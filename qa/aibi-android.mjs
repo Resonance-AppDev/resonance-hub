@@ -302,7 +302,7 @@ function fixture(){
  const roles=['general','wisdom','legal','ambassador','marketing','clarity'];
  const stamp=()=>new Date().toISOString();
  const rooms=Array.from({length:60},(_,i)=>({id:'x'+i,name:'Test '+i,assistant_key:roles[i%6],kind:'direct',member_count:2,status:'active',history_revision:1,question:'Sample',direct_contact_id:'p'+i,direct_contact_name:'Test '+i,updated_at:stamp()}));
- const stats=window.bench={read:0,shared:0,receipt:0,writes:0,limits:[],errors:[],voices:[],probes:[]};
+ const stats=window.bench={sent:[],swaps:[],read:0,shared:0,receipt:0,writes:0,limits:[],errors:[],voices:[],probes:[]};
  addEventListener('error',e=>{if(e.message)stats.errors.push(e.message.slice(0,140))});
  const get=window.fetch.bind(window);
  const reply=o=>new Response(JSON.stringify(o),{headers:{'Content-Type':'application/json'}});
@@ -334,14 +334,27 @@ function fixture(){
      for(let i=0;i<16000;i++)view.setInt16(44+2*i,Math.sin(.09*i)*3600*Math.sin(i/140)**2,true);
      return new Response(a,{headers:{'Content-Type':'audio/wav'}})
    }
+   if(s==='/api/rooms/x6/messages'&&options.method==='POST'){
+     const data=JSON.parse(options.body),uid='qa'+stats.sent.length;
+     stats.sent.push(data.expected_assistant_key);
+     return reply({message:{id:uid,room_id:'x6',body:'Local check',author_user_id:profile.id,author_kind:'human',created_at:stamp()}});
+   }
    const room=rooms.find(r=>s==='/api/rooms/'+r.id);
    if(room){
-     const count=Number(u.searchParams.get('limit')||80);stats.limits.push(count);
+     if(options.method==='PATCH'&&room.id==='x6'){
+       const selected=JSON.parse(options.body).assistant_key;
+       if(!roles.includes(selected))throw Error('Unknown assistant');
+       room.assistant_key=selected;room.updated_at=stamp();
+       stats.swaps.push(selected);
+     }
+     if(window.step)window.step.request=performance.now();
+     const count=Number(u.searchParams.get('limit')||16);stats.limits.push(count);
      const owner={user_id:profile.id,role:'owner',full_name:'Synthetic QA',auto_reply:0};
      const peer={user_id:room.direct_contact_id,full_name:room.name,role:'member'};
      const messages=Array.from({length:count},(_,i)=>({id:room.id+'q'+i,room_id:room.id,author_user_id:i%2?peer.user_id:profile.id,author_kind:'human',author_name:i%2?peer.full_name:profile.full_name,created_at:new Date(Date.now()-1000*(count-i)).toISOString(),reactions:[],body:'Synthetic line '+i,my_read:false}));
-     Object.assign(messages[count-3],{author_user_id:null,author_kind:'ai',assistant_key:room.assistant_key,body:'Synthetic test reply'});
+     Object.assign(messages[count-3],{author_user_id:null,author_kind:'ai',assistant_key:room.id==='x6'?'general':room.assistant_key,body:'Synthetic test reply'});
      await new Promise(done=>setTimeout(done,100));
+     if(window.step)window.step.response=performance.now();
      return reply({room,my_membership:owner,members:[owner,peer],contact:{id:peer.user_id,full_name:peer.full_name},messages,ai_jobs:[],history:{next_before:'200'}});
    }
    return reply({changed:false,messages:[],contacts:[],people:[]});
@@ -367,14 +380,16 @@ await test('Main mobile opening and receipts',async()=>{
      ['general','Vega · AiBi'],['wisdom','Knowledge-2-Wisdom AI'],['legal','Legal-Eagle AI'],
      ['ambassador','Ambassador AI · Business'],['marketing','Ambassador AI · Marketing & Sales'],['clarity','Clarity AI']
    ];
-   const times=[],seen=new Set();let badges=0;
+   const times=[],seen=new Set(),segments=[];let badges=0;
    for(let i=0;i<24;i++){
      const id='x'+i%6, row=()=>q('#overview-room-list [data-room="'+id+'"]');
      await until(row);
-     const start=performance.now();row().click();
+     const phase=window.step={};const start=performance.now();row().click();phase.returned=performance.now();
      await until(()=>q('#message-'+id+'q15')&&q('#composer-input:enabled'));
      await frame();
-     times.push(Math.round(performance.now()-start));
+     const end=performance.now();window.step=null;
+     times.push(Math.round(end-start));
+     segments.push([end-start,phase.returned-start,phase.request-start,phase.response-phase.request,end-phase.response].map(Math.round));
      const speaker=q('#message-'+id+'q13 [data-circle="presenter"]')?.dataset.speaker;
      const [key,title]=identities[i%6];
      if(speaker!==key || q('#message-name-'+id+'q13')?.textContent!==title ||
@@ -392,7 +407,7 @@ await test('Main mobile opening and receipts',async()=>{
    }
    const median=a=>{a.sort((x,y)=>x-y);return Math.round((a[a.length/2-1]+a[a.length/2])/2)};
    const firstSix=median(times.slice(0,6)),reopens=median(times.slice(6));
-   return {roles:[...seen],opens:times.length,firstSix,reopens,median:median(times),p95:times[22],badges,...window.bench};
+   return {segments,roles:[...seen],opens:times.length,firstSix,reopens,median:median(times),p95:times[22],badges,...window.bench};
  });
  console.log('OPEN',JSON.stringify(timing));
  assert.equal(timing.roles.length,6);
@@ -499,6 +514,32 @@ await test('Visible but unfocused chat withholds reads until focus returns',asyn
    await pause(200);
  }
  throw Error('No receipt after native focus '+JSON.stringify(await js(()=>window.testReads)));
+});
+// Change the assistant on the same thread. All writes stay in the local fixture.
+await test('Twelve same-chat changes and sends',async()=>{
+ const result=await js(async()=>{
+   const q=s=>document.querySelector(s),tick=()=>new Promise(r=>setTimeout(r,55));
+   async function waitFor(get,name){for(let i=0;i<135;i++){const v=get();if(v)return v;await tick()}throw Error('Missing '+name)}
+   const tests=['wisdom','legal','clarity','marketing','ambassador','general'];
+   for(let i=0;i<12;i++){
+     const key=tests[i%6];
+     (await waitFor(()=>q('#mention-aibi:enabled'),'assistant')).click();
+     (await waitFor(()=>q('dialog[open] [data-switch]'),'change')).click();
+     const select=await waitFor(()=>q('#ai-panel [data-choices] select'),'picker');
+     select.value=key;select.dispatchEvent(new Event('change',{bubbles:true}));
+     (await waitFor(()=>q('#ai-panel .ai-apply:enabled'),'switch')).click();
+     await waitFor(()=>!q('#ai-panel[open]')&&q('#choose-chat-ai .sf-'+key)&&q('#mention-aibi .sf-'+key),'new selection');
+     if(!q('#message-name-x6q13')?.textContent.includes('Vega'))throw Error('Previous byline changed');
+     const f=q('#composer-input');f.value='@AiBi local check '+i;f.dispatchEvent(new Event('input',{bubbles:true}));
+     (await waitFor(()=>q('#send-message:enabled'),'synthetic send')).click();
+     await waitFor(()=>window.bench.sent.length>i,'outgoing selection');
+     if(window.bench.sent[i]!==key||window.bench.swaps[i]!==key)throw Error('Assistant mismatch');
+     await tick();
+   }
+   return {changes:window.bench.swaps.length,sends:window.bench.sent.length,previousByline:'Vega'};
+ });
+ assert.equal(result.changes,12);assert.equal(result.sends,12);
+ return result;
 });
 // Exercise the deployed signed-in UI with an in-memory transport and no live identity.
 await test('Independent, isolated 120-message rooms and receipts',async()=>{
