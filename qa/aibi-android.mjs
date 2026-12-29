@@ -43,7 +43,7 @@ public class Lab extends Activity {
     });
     w.setWebChromeClient(new WebChromeClient(){
       public void onPermissionRequest(PermissionRequest r){
-        if("https://www.reson8.life".equals(r.getOrigin().toString().replaceAll("/$","")) && java.util.Arrays.asList(r.getResources()).contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE))
+        if(java.util.Arrays.asList("https://www.reson8.life","https://www.aibi.reson8.life").contains(r.getOrigin().toString().replaceAll("/$","")) && java.util.Arrays.asList(r.getResources()).contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE))
           r.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
         else r.deny();
       }
@@ -103,6 +103,10 @@ async function openSite(url){
 await send('Page.enable');
 console.log('Device',await js(()=>navigator.userAgent));
 const results=[];
+for(const host of [main,other]){
+ const {version,id}=await (await fetch(host+'/app-release.json',{cache:'no-store'})).json();
+ console.log('RELEASE',host,version,id);
+}
 async function test(name,body){
  try{
    const result=await body();
@@ -121,7 +125,7 @@ await test('Six built-in playback checks',async()=>{
      q('#presenter').value=o.value;q('#run').click();
      if(!await until(()=>q('dialog[open] [data-talk]:enabled')))throw Error('No player '+o.value);
      const canvas=q('dialog[open] canvas'),ctx=canvas.getContext('2d');
-     const pixels=()=>ctx.getImageData(130,230,250,140).data;
+     const pixels=()=>ctx.getImageData(.36*canvas.width,.45*canvas.height,.3*canvas.width,.26*canvas.height).data;
      const still=pixels();
      q('[data-talk]').click();
      let peak=0,moving=0;
@@ -141,7 +145,7 @@ await test('Six built-in playback checks',async()=>{
  });
  console.log('PLAYBACK',JSON.stringify(rows));
  assert.equal(rows.length,6);
- assert(rows.every(r=>r.moving>2&&r.stats.length>0),'Missing playback or motion');
+ assert(rows.every(r=>r.moving>2&&r.stats.includes('played')&&r.stats.includes('0 buffering events')),'Missing playback or motion');
  return rows.length;
 });
 await test('Device voice inventory',async()=>js(async()=>{
@@ -155,6 +159,11 @@ await test('Independent guest',async()=>{
    if(q('#guest')?.offsetWidth)q('#guest').click();
    for(let i=0;i<50&&!q('#message')?.offsetWidth;i++)await sleep(100);
    if(!q('#message')?.offsetWidth)throw Error('No composer');
+   const mode=q('#mode'),choices=[];
+   for(const pick of mode.options){
+     mode.value=pick.value;mode.dispatchEvent(new Event('change',{bubbles:true}));choices.push(q('#ask-device').textContent);
+   }
+   if(new Set(choices).size!==6)throw Error('Missing role '+choices.join(','));
    const times=[];
    for(let i=0;i<30;i++){
       const input=q('#message'),start=performance.now();
@@ -165,17 +174,19 @@ await test('Independent guest',async()=>{
       await new Promise(requestAnimationFrame);times.push(Math.round(performance.now()-start));
    }
    times.sort((a,b)=>a-b);
-   return {localMessages:times.length,median:times[15],p95:times[28],camera:!!q('#take-chat-photo'),ask:q('#ask-device')?.innerText};
+   return {choices,localMessages:times.length,median:times[15],p95:times[28],camera:!!q('#take-chat-photo'),ask:q('#ask-device')?.innerText};
  });
 });
+await test("Independent camera, review, cancellation",cameraTest);
 function fixture(){
  if(location.origin!=='https://www.reson8.life'||location.pathname!=='/app')return;
- history.replaceState(null,'','/app');
+ history.replaceState(null,'','/app#device-qa');
+ window.EventSource=class extends EventTarget {static OPEN=1;static CLOSED=2;readyState=1;constructor(){super();queueMicrotask(()=>this.onopen?.(new Event('open')))} close(){this.readyState=2}};
  const profile={id:'synthetic',email:'nobody@example.invalid',username:'sampleuser',full_name:'Synthetic QA',age_range:'18-plus',profile_completed:1,pilot_access:'adult'};
  const roles=['general','wisdom','legal','ambassador','marketing','clarity'];
  const stamp=()=>new Date().toISOString();
  const rooms=Array.from({length:60},(_,i)=>({id:'x'+i,name:'Test '+i,assistant_key:roles[i%6],kind:'direct',member_count:2,status:'active',history_revision:1,question:'Sample',direct_contact_id:'p'+i,direct_contact_name:'Test '+i,updated_at:stamp()}));
- const stats=window.bench={read:0,receipt:0,writes:0,limits:[],errors:[]};
+ const stats=window.bench={read:0,shared:0,receipt:0,writes:0,limits:[],errors:[],voices:[],probes:[]};
  addEventListener('error',e=>{if(e.message)stats.errors.push(e.message.slice(0,140))});
  const get=window.fetch.bind(window);
  const reply=o=>new Response(JSON.stringify(o),{headers:{'Content-Type':'application/json'}});
@@ -188,8 +199,19 @@ function fixture(){
      const marks=JSON.parse(u.searchParams.get('receipts')||'[]');stats.receipt+=marks.length;
      return reply({owner:profile.id,people:[],epoch:1,visible:true,receipt_epoch:1,share_receipts:true,receipts:marks.map(id=>({id,count:1,version:0}))});
    }
-   if(s.endsWith('/read')){stats.read++;return reply({room:s.split('/')[3],count:0})}
-   if(s.endsWith('/attachments'))stats.writes++;
+   if(s.endsWith('/read')){stats.read++;const b=JSON.parse(options.body);if(b.share_receipts===true&&b.receipt_epoch===1&&b.messages.length)stats.shared++;return reply({room:s.split('/')[3],count:0})}
+   if(s.includes('/attachments'))stats.writes++;
+   if(s==='/api/reply-speech'){
+     const {room,voice,message}=JSON.parse(options.body);
+     stats.voices.push([room,voice,message]);
+     const a=new Uint8Array(32044),view=new DataView(a.buffer);
+     const str=(i,s)=>a.set(new TextEncoder().encode(s),i);
+     str(0,'RIFF');view.setUint32(4,32036,true);str(8,'WAVEfmt ');
+     [16,1,1,16000,32000,2,16].forEach((v,i)=>{const k=[16,20,22,24,28,32,34][i];if(i===0||i===3||i===4)view.setUint32(k,v,true);else view.setUint16(k,v,true)});
+     str(36,'data');view.setUint32(40,32000,true);
+     for(let i=0;i<16000;i++)view.setInt16(44+2*i,Math.sin(.09*i)*3600*Math.sin(i/140)**2,true);
+     return new Response(a,{headers:{'Content-Type':'audio/wav'}})
+   }
    const room=rooms.find(r=>s==='/api/rooms/'+r.id);
    if(room){
      const count=Number(u.searchParams.get('limit')||80);stats.limits.push(count);
@@ -217,10 +239,14 @@ await test('Main mobile opening and receipts',async()=>{
      await until(()=>q('#message-'+id+'q15')&&q('#composer-input:enabled'));
      await frame();
      times.push(Math.round(performance.now()-start));
-     const speaker=q('[data-speaker]')?.dataset.speaker;
+     const speaker=q('#message-'+id+'q13 [data-circle="presenter"]')?.dataset.speaker;
      if(speaker)seen.add(speaker);
      if(i%4===0){
        await wait(1350);
+       if(!q('[data-sent-receipt].is-read')&&i===0)await wait(3200);
+       const rect=e=>{if(!e)return [];const b=e.getBoundingClientRect();return [b.top,b.bottom].map(Math.round)};
+       const log=q('#message-scroll'),last=q('#message-'+id+'q15 [data-read-message]');
+       window.bench.probes.push({focus:document.hasFocus(),hidden:document.hidden,dialog:q('dialog[open]')?.id,log:rect(log),last:rect(last),seen:window.bench.read,visible:window.bench.receipt});
        if(q('[data-sent-receipt].is-read'))badges++;
      }
      if(i<23){q('#back-to-directory').click();await until(()=>q('#overview-room-list'));await frame()}
@@ -230,25 +256,49 @@ await test('Main mobile opening and receipts',async()=>{
  });
  console.log('OPEN',JSON.stringify(timing));
  assert.equal(timing.roles.length,6);
- assert(timing.badges>0&&timing.read>0,'Read display or response not observed');
+ assert(timing.shared>0&&timing.badges>0&&timing.read>0,'Read display or response not observed');
  return timing.opens;
 });
-await test('Emulated camera, photo review and cancellation',async()=>{
+async function cameraTest(){
  const camera=await js(async()=>{
    const q=s=>document.querySelector(s),wait=ms=>new Promise(done=>setTimeout(done,ms));
    if(!q('#take-chat-photo'))throw Error('Camera control missing');
    q('#take-chat-photo').click();
-   for(let i=0;i<150&&!q('#camera-shutter')?.offsetWidth;i++)await wait(100);
-   if(!q('#camera-shutter')?.offsetWidth)throw Error(q('#chat-camera p')?.innerText||'Camera unavailable');
+   for(let i=0;i<150&&!q('#camera-shutter, #capture-photo')?.offsetWidth;i++)await wait(100);
+   if(!q('#camera-shutter, #capture-photo')?.offsetWidth)throw Error(q('#chat-camera p')?.innerText||'Camera unavailable');
    const video=q('#chat-camera video'),tracks=video.srcObject.getTracks();
-   const size=[video.videoWidth,video.videoHeight];q('#camera-shutter').click();
+   const size=[video.videoWidth,video.videoHeight];q('#camera-shutter, #capture-photo').click();
    for(let i=0;i<80&&!q('#file-review[open]');i++)await wait(100);
    const review=q('#file-review[open]');if(!review)throw Error('Photo review missing');
    review.close();await wait(250);
-   return {size,stopped:tracks.every(t=>t.readyState==='ended'),uploads:window.bench.writes};
+   return {size,stopped:tracks.every(t=>t.readyState==='ended'),uploads:window.bench?.writes??0};
  });
  console.log('PHOTO',JSON.stringify(camera));
  assert(camera.size[0]>0&&camera.stopped&&camera.uploads===0);return 'passed';
+}
+await test("Main camera, review, cancellation",cameraTest);
+await test("Synthetic voice routing for each AI reply",async()=>{
+ const checks=await js(async()=>{
+  const q=s=>document.querySelector(s),wait=t=>new Promise(f=>setTimeout(f,t));
+  const until=async f=>{for(let j=0;j<140;j++){if(f())return;await wait(65)}throw Error('No control '+String(f).slice(0,75)+' '+JSON.stringify(window.bench.voices))};
+  for(let i=0;i<6;i++){
+    const id='x'+i;
+    q('#back-to-directory').click();
+    const row=()=>q('#overview-room-list [data-room="'+id+'"]');
+    await until(row);row().click();
+    const watch=()=>q('#message-'+id+'q13 [data-circle="presenter"]');
+    await until(watch);watch().click();
+    const go=()=>q('dialog[open] [data-media-play]:enabled');
+    await until(go);go().click();
+    await until(()=>window.bench.voices.length>i);
+    await wait(1400);
+    q('dialog[open] [data-close]').click();await wait(180);
+  }
+  return window.bench.voices;
+ });
+ console.log('VOICE ROUTES',JSON.stringify(checks));
+ assert.deepEqual(checks,['hannah','hannah','diana','daniel','troy','autumn'].map((v,i)=>['x'+i,v,'x'+i+'q13']));
+ return checks.length;
 });
 socket.close();
 console.log('SUMMARY',JSON.stringify(results));
