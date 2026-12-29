@@ -26,13 +26,28 @@ jobs:
           set -eu
           echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export ANDROID_USER_HOME="$HOME/.android" ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           test -c /dev/kvm
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           IMG="system-images;android-$API;google_apis;x86_64"
           sdkmanager --install "$IMG" "build-tools;35.0.0" "platforms;android-35" "platform-tools" "emulator" > "$RUNNER_TEMP/sdk.txt"
           echo no | avdmanager create avd -n lab -k "$IMG" -d pixel_5 --force
+          if ! test -f "$ANDROID_AVD_HOME/lab.ini"; then
+            loc=$(find "$HOME" -name 'lab.ini' -type f -print -quit)
+            if [ -n "$loc" ]; then export ANDROID_AVD_HOME="$(dirname "$loc")"; fi
+          fi
+          emulator -list-avds | grep -x lab
+          adb start-server
           nohup emulator -avd lab -no-window -no-boot-anim -no-snapshot -no-audio -gpu swiftshader_indirect -camera-back emulated -camera-front none -cores 2 -memory 3072 > "$RUNNER_TEMP/phone.log" 2>&1 < /dev/null &
-          timeout 250 adb wait-for-device || { tail -30 "$RUNNER_TEMP/phone.log"; exit 1; }
+          phone=$!
+          for k in {1..70}; do
+            if ! kill -0 "$phone"; then tail -25 "$RUNNER_TEMP/phone.log"; exit 1; fi
+            if adb devices | grep -q emulator; then break; fi
+            sleep 1
+          done
+          timeout 75 adb wait-for-device || { tail -30 "$RUNNER_TEMP/phone.log"; exit 1; }
           timeout 270 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
           adb shell input keyevent 82
           adb shell wm size 1080x2160
@@ -40,7 +55,9 @@ jobs:
           adb shell getprop ro.build.version.release
           adb shell cmd webviewupdate getCurrentWebViewPackage || true
       - name: Exercise public sites with isolated synthetic chats
-        run: node qa/aibi-android.mjs
+        run: |
+          node --version
+          node qa/aibi-android.mjs
       - name: Stop emulator
         if: always()
         run: timeout 20 adb emu kill || true
