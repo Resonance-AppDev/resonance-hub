@@ -401,13 +401,14 @@ await test("Store synthetic picture in local guest chat",async()=>{
 });
 function fixture(){
  if(location.origin!=='https://www.reson8.life'||location.pathname!=='/app')return;
+ const localMedia=location.search.includes('test=localMedia');
  if(['?client=live','?client=live&aibi_update=0123456789abcdef'].includes(location.search)){
    window.liveTestEntry=location.search;
    window.testBackupCalls=0;
    window.aibiWorkspaceBackup={postMessage(){window.testBackupCalls++}};
  }else history.replaceState(null,'','/app#device-qa');
  window.EventSource=class extends EventTarget {static OPEN=1;static CLOSED=2;readyState=1;constructor(){super();queueMicrotask(()=>this.onopen?.(new Event('open')))} close(){this.readyState=2}};
- const profile={id:'synthetic',email:'nobody@example.invalid',username:'sampleuser',full_name:'Synthetic QA',age_range:'18-plus',profile_completed:1,pilot_access:'adult'};
+ const profile={call_access:localMedia,id:'synthetic',email:'nobody@example.invalid',username:'sampleuser',full_name:'Synthetic QA',age_range:'18-plus',profile_completed:1,pilot_access:'adult'};
  const roles=['general','wisdom','legal','ambassador','marketing','clarity'];
  const stamp=()=>new Date().toISOString();
  const rooms=Array.from({length:60},(_,i)=>({id:'x'+i,name:'Test '+i,assistant_key:roles[i%6],kind:'direct',member_count:2,status:'active',history_revision:1,question:'Sample',direct_contact_id:'p'+i,direct_contact_name:'Test '+i,updated_at:stamp()}));
@@ -753,6 +754,152 @@ await test('Support to live Android workspace with synthetic bridge',async()=>{
    await send('Network.setUserAgentOverride',{userAgent:original});
  }
 });
+
+// Start the deployed call UI with generated sources. Signalling and the other
+// endpoints are local to this emulator. No microphone or external peer is used.
+async function mediaLab(){
+ const wait=ms=>new Promise(f=>setTimeout(f,ms)),q=s=>document.querySelector(s);
+ async function until(fn,why,n=140){
+   for(let i=0;i<n;i++){const value=await fn();if(value)return value;await wait(80)}
+   throw Error(why);
+ }
+ const Native=RTCPeerConnection;
+ const peers=[],tracks=[],timers=[],ctx=new AudioContext();
+ const stats={cycles:0,muted:0,leaves:0,rounds:[]};
+ const check=(ok,msg)=>{if(!ok)throw Error(msg)};
+ const pc=()=>{const p=new Native({iceServers:[],bundlePolicy:'max-bundle'});peers.push(p);return p};
+ const gather=async p=>{await until(()=>p.iceGatheringState==='complete','ICE gathering',65);check(/^a=candidate:/m.test(p.localDescription.sdp),'no local candidate')};
+ const sample=(hz,video)=>{
+   const oscillator=ctx.createOscillator(),gain=ctx.createGain(),out=ctx.createMediaStreamDestination();
+   oscillator.frequency.value=hz;gain.gain.value=.07;oscillator.connect(gain).connect(out);oscillator.start();
+   const stream=out.stream;
+   if(video){
+     const canvas=document.createElement('canvas');canvas.width=208;canvas.height=144;
+     const g=canvas.getContext('2d');let i=0;
+     function draw(){g.fillStyle=++i%2?'navy':'teal';g.fillRect(0,0,208,144);g.fillStyle='white';g.fillRect(i%145,20,44,33)}
+     draw();timers.push(setInterval(draw,96));stream.addTrack(canvas.captureStream(10).getVideoTracks()[0]);
+   }
+   tracks.push(...stream.getTracks());return stream
+ };
+ const inbound=async p=>{
+   let audio=0,frames=0,packets=0;
+   for(const v of (await p.getStats()).values())if(v.type==='inbound-rtp'){
+     if(v.kind==='audio'){audio+=v.totalAudioEnergy||0;packets+=v.packetsReceived||0}
+     if(v.kind==='video')frames+=v.framesDecoded||0;
+   }
+   return {energy:Math.round(audio*1000000),frames,packets}
+ };
+ let c,control,button,remote,answer,local,remoteVideo,phase,fixtureProblem;
+ const baseFetch=window.fetch;
+ window.fetch=async(resource,options={})=>{
+   const path=new URL(resource.url||resource,location.href).pathname;
+   if(!path.startsWith('/api/circle/audio'))return baseFetch(resource,options);
+   const json=o=>new Response(JSON.stringify(o),{headers:{'Content-Type':'application/json'}});
+   if(path.endsWith('/leave')){stats.leaves++;return json({})}
+   if(!/\/(join|pulse)$/.test(path))return json({incoming:null});
+   const offer=JSON.parse(options.body).packets?.find(p=>p.type==='offer');
+   const member={session:'zzsyntheticremote',name:'Remote fixture'};
+   if(offer&&!answer){
+     try{
+       await remote.setRemoteDescription({type:'offer',sdp:offer.sdp});
+       for(const t of remote.getTransceivers())if(t.receiver.track.kind==='video')t.direction='sendrecv';
+       await remote.setLocalDescription(await remote.createAnswer());await gather(remote);
+       answer={type:'answer',generation:offer.generation,sdp:remote.localDescription.sdp};
+     }catch(e){fixtureProblem=e.name;throw e}
+   }
+   return json({peers:[{...member,...(answer?{description:answer,revision:1}:{})}]})
+ };
+ await ctx.resume();
+ check(ctx.state==='running','audio context');
+ const open=await until(()=>q('#overview-room-list [data-room="x2"]'),'no synthetic room');open.click();
+ await until(()=>q('#message-x2q15')&&q('[data-circle="call"]'),'call control');
+ const callBtn=q('[data-circle="call"]');callBtn.click();
+ await until(()=>window.AiBiCalls&&q('.call-picker[open] [data-start]'),'call sheet');
+ const sound=window.AiBiCastCallSound;
+ window.AiBiCastCallSound=(call,b,...args)=>{c=call;button=b;control=sound(call,b,...args);return control};
+ const capture=navigator.mediaDevices.getUserMedia;
+ Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:async opts=>sample(420,!!opts.video)});
+ window.RTCPeerConnection=class extends Native{constructor(){super({iceServers:[],bundlePolicy:'max-bundle'});local=this;peers.push(this)}};
+ let receiver;
+ try{
+  for(const video of [false,true]){
+   c=control=local=answer=null;remote=pc();phase=video?'video':'voice';
+   const s=sample(780,video);
+   for(const t of s.getTracks())remote.addTrack(t,s);
+   remoteVideo=document.createElement('video');remoteVideo.muted=true;remoteVideo.playsInline=true;
+   remote.ontrack=({track})=>{if(track.kind==='video'){remoteVideo.srcObject=new MediaStream([track]);remoteVideo.play().catch(()=>{})}};
+   remote.ondatachannel=e=>{
+     const ch=e.channel;
+     const tell=()=>{if(ch.readyState==='open')ch.send(JSON.stringify({type:'state',video}))};
+     ch.onopen=tell;ch.onmessage=e=>{if(JSON.parse(e.data).type==='video-status')tell()};tell()
+   };
+   if(video)callBtn.click();
+   const start=await until(()=>q('.call-picker[open] '+(video?'[data-video-start]':'[data-start]')),'start '+phase);
+   start.click();
+   await until(()=>local&&local.connectionState==='connected'&&remote.connectionState==='connected','peer connection',185);
+   const a=await until(()=>c&&[...c.links.values()][0]?.audio,'incoming player');
+   await until(()=>!a.paused&&a.srcObject?.getAudioTracks()[0]&&!a.muted,'phone playback');
+   const media=await until(async()=>{
+     const up=await inbound(remote),down=await inbound(local);
+     if(up.energy&&down.energy&&(!video||up.frames>2&&down.frames>2))return {kind:phase,up,down}
+   },'bidirectional media',130);
+   const mute=q('.call-studio [data-mute]');
+   mute.click();check(!c.stream.getAudioTracks()[0].enabled,'mute');
+   mute.click();check(c.stream.getAudioTracks()[0].enabled,'unmute');stats.muted++;
+   if(video){
+     const tx=pc(),rx=pc(),slot=tx.addTransceiver('audio',{direction:'sendonly'}).sender;
+     const play=document.createElement('button'),hint=document.createElement('span');
+     hint.id='cast-output-state';document.body.append(play,hint);
+     receiver=AiBiCastTVSound(play);
+     rx.ontrack=({track})=>receiver.track(track);
+     receiver.connect((id,mode)=>{control.receive(id,mode);return true});
+     control.connect((id,mode)=>{receiver.receive(id,mode);return true},slot);
+     await tx.setLocalDescription(await tx.createOffer());await gather(tx);
+     await rx.setRemoteDescription(tx.localDescription);
+     await rx.setLocalDescription(await rx.createAnswer());await gather(rx);
+     await tx.setRemoteDescription(rx.localDescription);
+     await until(()=>rx.connectionState==='connected','TV peer');
+     stats.tv=[];
+     for(let i=0;i<3;i++){
+       const before=await inbound(rx);
+       button.click();
+       await until(()=>{if(!play.hidden&&play.textContent==='Play TV sound')play.click();return a.muted&&hint.textContent==='Sound on TV'},'switch to TV');
+       const energy=await until(async()=>{const m=await inbound(rx);return m.energy>before.energy+8&&m.energy-before.energy},'TV energy');
+       stats.tv.push(energy);
+       if(i===1)play.click();else button.click();
+       await until(()=>slot.track===null&&!a.muted&&!a.paused&&hint.textContent==='Sound on phone','restore phone');
+       await wait(450);stats.cycles++;
+     }
+     receiver.clear();control.clear();tx.close();rx.close();play.remove();hint.remove()
+   }
+   q('.call-studio [data-end]').click();
+   await until(()=>!AiBiCalls.active()&&local.connectionState==='closed','end');
+   check(c.stream.getTracks().every(t=>t.readyState==='ended'),'local track leak');
+   stats.rounds.push(media);
+   remote.close();remoteVideo.pause();remoteVideo.srcObject=null;
+   s.getTracks().forEach(t=>t.stop());await wait(400)
+  }
+  return stats
+ }catch(e){
+  throw Error([phase,e.message,fixtureProblem,local?.connectionState,remote?.connectionState,local?.iceGatheringState,!!answer,!!control].join(' / '))
+ }finally{
+  window.AiBiCastCallSound=sound;window.RTCPeerConnection=Native;receiver?.clear();control?.clear();
+  for(const p of peers)p.close();for(const t of tracks)t.stop();for(const timer of timers)clearInterval(timer);
+  await ctx.close();window.fetch=baseFetch;Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:capture})
+ }
+}
+await test('Live call controls, duplex WebRTC and three TV sound round trips',async()=>{
+ const ua=await js(()=>navigator.userAgent);
+ try{
+   await send('Network.setUserAgentOverride',{userAgent:ua+' AiBiAndroid/2 AiBiPreview/17'});
+   await openSite(main+'/app?auth=signup&test=localMedia');
+   const data=await js(mediaLab);
+   console.log('MEDIA',JSON.stringify(data));
+   assert(data.rounds.length===2&&data.cycles===3&&data.muted===2&&data.leaves===2);
+   return data;
+ }finally{await send('Network.setUserAgentOverride',{userAgent:ua})}
+});
+
 // Exercise the deployed signed-in UI with an in-memory transport and no live identity.
 await test('Independent, isolated 120-message rooms and receipts',async()=>{
  await openSite(other+'/app?receipt-lab=1');
