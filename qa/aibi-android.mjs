@@ -237,7 +237,10 @@ for(const host of [main,other]){
  releases.set(host,id);
  console.log('RELEASE',host,version,id);
 }
+// Focused two-way media diagnostic for the two emulator builds.
+const onlyMedia=true;
 async function test(name,body){
+ if(onlyMedia&&!name.includes('duplex WebRTC'))return;
  try{
    const result=await body();
    results.push({name,result});console.log('RESULT',name,JSON.stringify(result));
@@ -764,18 +767,18 @@ async function mediaLab(){
    throw Error(why);
  }
  const Native=RTCPeerConnection;
- const peers=[],tracks=[],timers=[],ctx=new AudioContext();
+ const peers=[],tracks=[],sources=[],timers=[],ctx=new AudioContext();
  const stats={cycles:0,muted:0,leaves:0,rounds:[]};
  const check=(ok,msg)=>{if(!ok)throw Error(msg)};
  const pc=()=>{const p=new Native({iceServers:[],bundlePolicy:'max-bundle'});peers.push(p);return p};
  const gather=async p=>{await until(()=>p.iceGatheringState==='complete','ICE gathering',65);check(/^a=candidate:/m.test(p.localDescription.sdp),'no local candidate')};
  const sample=(hz,video)=>{
    const oscillator=ctx.createOscillator(),gain=ctx.createGain(),out=ctx.createMediaStreamDestination();
-   oscillator.frequency.value=hz;gain.gain.value=.07;oscillator.connect(gain).connect(out);oscillator.start();
+   oscillator.frequency.value=hz;gain.gain.value=.07;oscillator.connect(gain).connect(out);oscillator.start();sources.push(oscillator,gain,out);
    const stream=out.stream;
    if(video){
      const canvas=document.createElement('canvas');canvas.width=208;canvas.height=144;
-     const g=canvas.getContext('2d');let i=0;
+     sources.push(canvas);const g=canvas.getContext('2d');let i=0;
      function draw(){g.fillStyle=++i%2?'navy':'teal';g.fillRect(0,0,208,144);g.fillStyle='white';g.fillRect(i%145,20,44,33)}
      draw();timers.push(setInterval(draw,96));stream.addTrack(canvas.captureStream(10).getVideoTracks()[0]);
    }
@@ -784,12 +787,12 @@ async function mediaLab(){
  const inbound=async p=>{
    let audio=0,frames=0,packets=0;
    for(const v of (await p.getStats()).values())if(v.type==='inbound-rtp'){
-     if(v.kind==='audio'){audio+=v.totalAudioEnergy||0;packets+=v.packetsReceived||0}
-     if(v.kind==='video')frames+=v.framesDecoded||0;
+     if((v.kind||v.mediaType)==='audio'){audio+=v.totalAudioEnergy||0;packets+=v.packetsReceived||0}
+     if((v.kind||v.mediaType)==='video')frames+=v.framesDecoded||0;
    }
    return {energy:Math.round(audio*1000000),frames,packets}
  };
- let c,control,button,remote,answer,local,remoteVideo,phase,fixtureProblem;
+ let remoteAudio,last,telemetry;let c,control,button,remote,answer,local,remoteVideo,phase,fixtureProblem;
  const baseFetch=window.fetch;
  window.fetch=async(resource,options={})=>{
    const path=new URL(resource.url||resource,location.href).pathname;
@@ -827,7 +830,14 @@ async function mediaLab(){
    const s=sample(780,video);
    for(const t of s.getTracks())remote.addTrack(t,s);
    remoteVideo=document.createElement('video');remoteVideo.muted=true;remoteVideo.playsInline=true;
-   remote.ontrack=({track})=>{if(track.kind==='video'){remoteVideo.srcObject=new MediaStream([track]);remoteVideo.play().catch(()=>{})}};
+   remoteAudio=document.createElement('audio');remoteAudio.autoplay=true;remoteAudio.playsInline=true;
+   document.body.append(remoteAudio,remoteVideo);
+   remote.ontrack=({track})=>{
+     if(track.kind==='audio'){
+       remoteAudio.srcObject=new MediaStream([track]);
+       remoteAudio.play().catch(e=>fixtureProblem='remote audio '+e.name);
+     }
+     if(track.kind==='video'){remoteVideo.srcObject=new MediaStream([track]);remoteVideo.play().catch(()=>{})}};
    remote.ondatachannel=e=>{
      const ch=e.channel;
      const tell=()=>{if(ch.readyState==='open')ch.send(JSON.stringify({type:'state',video}))};
@@ -841,7 +851,7 @@ async function mediaLab(){
    await until(()=>!a.paused&&a.srcObject?.getAudioTracks()[0]&&!a.muted,'phone playback');
    const media=await until(async()=>{
      const up=await inbound(remote),down=await inbound(local);
-     if(up.energy&&down.energy&&(!video||up.frames>2&&down.frames>2))return {kind:phase,up,down}
+     last={up,down,ctx:ctx.state,remotePaused:remoteAudio.paused,localPaused:a.paused};if(up.energy&&down.energy&&(!video||up.frames>2&&down.frames>2))return {kind:phase,up,down}
    },'bidirectional media',130);
    const mute=q('.call-studio [data-mute]');
    mute.click();check(!c.stream.getAudioTracks()[0].enabled,'mute');
@@ -864,7 +874,7 @@ async function mediaLab(){
        const before=await inbound(rx);
        button.click();
        await until(()=>{if(!play.hidden&&play.textContent==='Play TV sound')play.click();return a.muted&&hint.textContent==='Sound on TV'},'switch to TV');
-       const energy=await until(async()=>{const m=await inbound(rx);return m.energy>before.energy+8&&m.energy-before.energy},'TV energy');
+       const energy=await until(async()=>{const m=await inbound(rx);telemetry=[before,m];return m.energy>before.energy+8&&m.energy-before.energy},'TV energy');
        stats.tv.push(energy);
        if(i===1)play.click();else button.click();
        await until(()=>slot.track===null&&!a.muted&&!a.paused&&hint.textContent==='Sound on phone','restore phone');
@@ -876,14 +886,14 @@ async function mediaLab(){
    await until(()=>!AiBiCalls.active()&&local.connectionState==='closed','end');
    check(c.stream.getTracks().every(t=>t.readyState==='ended'),'local track leak');
    stats.rounds.push(media);
-   remote.close();remoteVideo.pause();remoteVideo.srcObject=null;
+   remote.close();remoteAudio.pause();remoteAudio.srcObject=null;remoteAudio.remove();remoteVideo.remove();remoteVideo.pause();remoteVideo.srcObject=null;
    s.getTracks().forEach(t=>t.stop());await wait(400)
   }
   return stats
  }catch(e){
-  throw Error([phase,e.message,fixtureProblem,local?.connectionState,remote?.connectionState,local?.iceGatheringState,!!answer,!!control].join(' / '))
+  throw Error([phase,e.message,fixtureProblem,JSON.stringify(telemetry||last),local?.connectionState,remote?.connectionState,local?.iceGatheringState,!!answer,!!control].join(' / '))
  }finally{
-  window.AiBiCastCallSound=sound;window.RTCPeerConnection=Native;receiver?.clear();control?.clear();
+  window.AiBiCastCallSound=sound;window.RTCPeerConnection=Native;receiver?.clear();control?.clear();sources.length=0;
   for(const p of peers)p.close();for(const t of tracks)t.stop();for(const timer of timers)clearInterval(timer);
   await ctx.close();window.fetch=baseFetch;Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:capture})
  }
@@ -1039,6 +1049,7 @@ await test('Independent offline storage, repeated relaunch and reconnect',async(
  return {offlineShell503:hits,offlineLoads:2,items:count,photos:1,onlineRecovery:true};
 });
 socket.close();
+assert.equal(results.length,1);
 console.log('SUMMARY',JSON.stringify(results));
 if(results.some(r=>r.failed))process.exitCode=1;
 
