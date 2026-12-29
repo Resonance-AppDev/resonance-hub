@@ -370,7 +370,11 @@ await test("Store synthetic picture in local guest chat",async()=>{
 });
 function fixture(){
  if(location.origin!=='https://www.reson8.life'||location.pathname!=='/app')return;
- history.replaceState(null,'','/app#device-qa');
+ if(['?client=live','?client=live&aibi_update=0123456789abcdef'].includes(location.search)){
+   window.liveTestEntry=location.search;
+   window.testBackupCalls=0;
+   window.aibiWorkspaceBackup={postMessage(){window.testBackupCalls++}};
+ }else history.replaceState(null,'','/app#device-qa');
  window.EventSource=class extends EventTarget {static OPEN=1;static CLOSED=2;readyState=1;constructor(){super();queueMicrotask(()=>this.onopen?.(new Event('open')))} close(){this.readyState=2}};
  const profile={id:'synthetic',email:'nobody@example.invalid',username:'sampleuser',full_name:'Synthetic QA',age_range:'18-plus',profile_completed:1,pilot_access:'adult'};
  const roles=['general','wisdom','legal','ambassador','marketing','clarity'];
@@ -618,6 +622,100 @@ await test('Twelve same-chat changes with a quoted Vega reply',async()=>{
  });
  assert.equal(result.changes,12);assert.equal(result.sends,12);
  return result;
+});
+// Synthetic native bridge shape only. This is not the signed APK and opens no device files.
+await test('Support to live Android workspace with synthetic bridge',async()=>{
+ const original=await js(()=>navigator.userAgent);
+ try{
+   await send('Network.setUserAgentOverride',{userAgent:original+' AiBiAndroid/2 AiBiPreview/17 AiBiDownloads/1'});
+   await openSite(main+'/support');
+   const setup=await js(()=>{
+     const link=document.querySelector('a[href="/app?client=live"]');
+     if(!link||link.textContent.trim()!=='Open live AiBi'||!link.offsetWidth)throw Error('Missing live support action');
+     if(window.aibiWorkspaceBackup)throw Error('Unexpected bridge on support');
+     return link.href;
+   });
+   assert.equal(setup,main+'/app?client=live');
+   await js(()=>{document.querySelector('a[href="/app?client=live"]').click()});
+   let loaded=false;
+   for(let n=0;n<200;n++){
+     await pause(120);
+     if(await js(()=>location.pathname==='/app' && document.readyState==='complete' && !!document.querySelector('#overview-room-list [data-room]')).catch(()=>false)){loaded=true;break}
+   }
+   assert(loaded,'Live launch did not reach synthetic chats');
+   const observed=await js(async()=>{
+     const q=s=>document.querySelector(s),wait=ms=>new Promise(r=>setTimeout(r,ms));
+     const until=async f=>{for(let n=0;n<90;n++){if(f())return;await wait(75)}throw Error('Live account panel unavailable')};
+     if(!navigator.userAgent.includes('AiBiPreview/17')||!window.bench||!window.aibiWorkspaceBackup)throw Error('Missing live-only fixture');
+     const settings=['#settings-top','#settings','#drawer-settings'].map(q).find(e=>e?.offsetWidth);
+     if(!settings)throw Error('Missing settings');
+     settings.click();
+     await until(()=>q('#settings-dialog[open] #tab-account')?.offsetWidth);
+     q('#tab-account').click();
+     await until(()=>q('#panel-account:not([hidden])')?.offsetWidth);
+     const panel=q('#panel-account');
+     const offline=panel.querySelector('[data-offline-workspace]');
+     const back=panel.querySelector('a[href="/app?local=1"]');
+     const summary=Array.from(panel.querySelectorAll('summary')).find(e=>e.textContent.includes('AiBi Reson8 · Live'));
+     if(!offline?.offsetWidth||!back||!summary)throw Error('Offline workspace, return link or live label missing');
+     if(!back.closest('details')?.open)summary.click();
+     await until(()=>back.offsetWidth);
+     await wait(200);
+     return {release:q('meta[name="aibi-release"]')?.content,liveLabel:true,offline:offline.href,builtIn:back.getAttribute('href'),
+       deviceBackupCalls:window.testBackupCalls,chatWrites:window.bench.sent.length,syntheticBridge:true};
+   });
+   assert.equal(observed.release,releases.get(main));
+   assert.equal(observed.offline,'https://appassets.androidplatform.net/device');
+   assert.equal(observed.builtIn,'/app?local=1');
+   assert.equal(observed.deviceBackupCalls,0);
+   assert.equal(observed.chatWrites,0);
+   // Discover a synthetic future web release. The page and all its reload assets remain real.
+   const started=await js(async()=>{
+     if(!document.querySelector('#settings-dialog[open]')||window.liveTestEntry!=='?client=live')throw Error('Settings must remain open');
+     const previous=window.fetch;
+     window.updateChecks=0;
+     window.fetch=async(resource,opts={})=>{
+       const url=new URL(resource.url||resource,location.href);
+       if(url.origin===location.origin && url.pathname==='/app-release.json' && (opts.method||resource.method||'GET')==='GET'){
+         window.updateChecks++;
+         return new Response(JSON.stringify({id:'0123456789abcdef',version:'v999999'}),{headers:{'Content-Type':'application/json'}});
+       }
+       return previous(resource,opts);
+     };
+     document.dispatchEvent(new Event('visibilitychange'));
+     for(let n=0;n<80;n++){
+       if(window.updateChecks&&document.querySelector('.app-update'))return performance.now();
+       await new Promise(r=>setTimeout(r,75));
+     }
+     throw Error('Synthetic release was not detected');
+   });
+   await pause(4100);
+   const stillOpen=await js(()=>{
+     if(!document.querySelector('#settings-dialog[open]')||!window.updateChecks||window.liveTestEntry!=='?client=live')throw Error('Update interrupted settings');
+     const now=performance.now();
+     document.querySelector('#close-settings').click();
+     return now;
+   });
+   assert(stillOpen-started>3000,'Update deferral too short');
+   let renewed;
+   for(let n=0;n<230;n++){
+     await pause(125);
+     renewed=await js(()=>{
+       if(window.liveTestEntry!=='?client=live&aibi_update=0123456789abcdef'||document.readyState!=='complete'||!window.bench)return null;
+       const q=s=>document.querySelector(s);
+       if(!q('#overview-room-list [data-room="x0"]')||!q('#panel-account [data-offline-workspace]'))return null;
+       return {release:q('meta[name="aibi-release"]')?.content,live:q('#panel-account').textContent.includes('AiBi Reson8 · Live'),calls:window.testBackupCalls,
+         chats:!!q('#overview-room-list [data-room="x0"]'),sends:window.bench.sent.length,retained:location.search.includes('client=live')};
+     }).catch(()=>null);
+     if(renewed)break;
+   }
+   assert(renewed,'Automatic reload did not retain the live client and synthetic chats');
+   assert.equal(renewed.release,releases.get(main));
+   assert(renewed.live&&renewed.retained&&renewed.chats&&renewed.calls===0&&renewed.sends===0);
+   return {...observed,mockRelease:'v999999',deferredMs:Math.round(stillOpen-started),autoNavigation:true,reloaded:renewed};
+ }finally{
+   await send('Network.setUserAgentOverride',{userAgent:original});
+ }
 });
 // Exercise the deployed signed-in UI with an in-memory transport and no live identity.
 await test('Independent, isolated 120-message rooms and receipts',async()=>{
