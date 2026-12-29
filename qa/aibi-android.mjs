@@ -64,11 +64,13 @@ build('apksigner','sign','--ks','temp.p12','--ks-pass','pass:'+pin,'aligned.apk'
 console.log(adb('install','-g','aligned.apk'));
 adb('shell','am','start','-W','-n','qa.sandbox.chat/.Lab');
 await pause(1500);
+console.log("Android",adb("shell","getprop","ro.build.version.release"));
 const pid=adb('shell','pidof','qa.sandbox.chat');
 assert.match(pid,/^\d+$/);
 adb('forward','tcp:9231','localabstract:webview_devtools_remote_'+pid);
 const pages=await (await fetch('http://127.0.0.1:9231/json/list')).json();
 const debuggerURL=pages.find(p=>p.type==='page').webSocketDebuggerUrl;
+assert(globalThis.WebSocket,"This check needs Node 22 or newer");
 const socket=new WebSocket(debuggerURL);
 const requests=new Map();let sequence=0;
 socket.onmessage=({data})=>{
