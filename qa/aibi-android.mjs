@@ -78,9 +78,24 @@ import android.app.Activity;
 import android.view.WindowManager;
 public class Lab extends Activity {
   WebView w;
+  static volatile boolean isolated=false;
+  static WebResourceResponse unavailable(){
+    return new WebResourceResponse("text/plain","UTF-8",503,"Offline fixture",java.util.Collections.<String,String>emptyMap(),new java.io.ByteArrayInputStream(new byte[0]));
+  }
+  static boolean publicRead(WebResourceRequest r){
+    android.net.Uri u=r.getUrl();
+    return "https".equals(u.getScheme()) && "GET".equals(r.getMethod()) &&
+      ("www.reson8.life".equals(u.getHost()) || "www.aibi.reson8.life".equals(u.getHost())) &&
+      !u.getPath().startsWith("/api/");
+  }
   android.widget.Button sibling;
   @Override protected void onNewIntent(android.content.Intent intent){
     super.onNewIntent(intent);
+    if(intent.hasExtra("offline")){
+      isolated=intent.getBooleanExtra("offline",false);
+      w.setNetworkAvailable(!isolated);
+      return;
+    }
     boolean chat=intent.getBooleanExtra("focusChat",true);
     if(chat){
       w.setFocusable(true);w.setFocusableInTouchMode(true);w.requestFocus();
@@ -99,15 +114,22 @@ public class Lab extends Activity {
     w.getSettings().setDomStorageEnabled(true);
     w.getSettings().setMediaPlaybackRequiresUserGesture(false);
     w.getSettings().setAllowFileAccess(false);
+    ServiceWorkerController.getInstance().setServiceWorkerClient(new ServiceWorkerClient(){
+      public WebResourceResponse shouldInterceptRequest(WebResourceRequest r){
+        if(isolated && "/app".equals(r.getUrl().getPath())) android.util.Log.i("EntryCheck","Guest shell network unavailable");
+        return isolated || !publicRead(r) ? unavailable() : null;
+      }
+    });
     w.setWebViewClient(new WebViewClient(){
       public WebResourceResponse shouldInterceptRequest(WebView v,WebResourceRequest r){
         android.net.Uri uri=r.getUrl();
         if(!"https".equals(uri.getScheme()))return null;
+        if(isolated)return unavailable();
         if("GET".equals(r.getMethod()) && "www.aibi.reson8.life".equals(uri.getHost()) && "/firebase.js".equals(uri.getPath())){
           byte[] fixture=android.util.Base64.decode("${Buffer.from(independentFixture).toString('base64')}",android.util.Base64.DEFAULT);
           return new WebResourceResponse("application/javascript","UTF-8",new java.io.ByteArrayInputStream(fixture));
         }
-        if("GET".equals(r.getMethod()) && ("www.reson8.life".equals(uri.getHost()) || "www.aibi.reson8.life".equals(uri.getHost())) && !uri.getPath().startsWith("/api/"))return null;
+        if(publicRead(r))return null;
         return new WebResourceResponse("text/plain","UTF-8",new java.io.ByteArrayInputStream(new byte[0]));
       }
     });
@@ -211,6 +233,58 @@ async function test(name,body){
  }catch(e){results.push({name,failed:true});console.error('FAILED',name,String(e.message).slice(0,420));}
 }
 
+// Public entry points. No account, installation prompt, TV pairing or permission requested.
+await test('One setup destination and stable Android launch paths',async()=>{
+ const primary=await (await fetch(main+'/manifest.webmanifest',{cache:'no-store'})).json();
+ assert.equal(primary.id,'/app');assert.equal(primary.start_url,'/app');
+ const independent=await (await fetch(other+'/manifest.webmanifest',{cache:'no-store'})).json();
+ assert.equal(independent.start_url,'/app');
+ assert.notEqual(independent.short_name,primary.short_name);
+ const tv=await (await fetch(main+'/tv.webmanifest',{cache:'no-store'})).json();
+ assert.equal(tv.start_url,'/tv');
+ for(const [from,to] of [[main+'/downloads',main+'/install'],[other+'/downloads',other+'/install'],[other+'/tv',main+'/tv']]){
+   const response=await fetch(from,{redirect:'manual',cache:'no-store'});
+   assert([301,302,307,308].includes(response.status));
+   assert.equal(new URL(response.headers.get('location'),from).href,to);
+ }
+ await openSite(main+'/install');
+ const setup=await js(()=>{
+   const q=s=>document.querySelector(s);
+   if(!q('a[href="/app"]')||!q('a[href="/tv"]')||!q('a[href="/remote"]'))throw Error('Missing setup link');
+   if(q('a[href$=".apk"]')||q('#android-tv-offer'))throw Error('Unexpected package offer');
+   if(document.documentElement.scrollWidth>innerWidth+1)throw Error('Setup overflow');
+   return {release:q('meta[name="aibi-release"]')?.content,screen:innerWidth};
+ });
+ assert.equal(setup.release,releases.get(main));
+ await openSite(other+'/install');
+ await js(()=>{
+   const links=Array.from(document.links).map(a=>a.href);
+   if(!links.includes('https://www.reson8.life/install')||!links.includes('https://www.reson8.life/tv')||!links.includes('https://www.aibi.reson8.life/app'))throw Error('Independent links changed');
+   if(document.documentElement.scrollWidth>innerWidth+1)throw Error('Independent overflow');
+ });
+ return {...setup,primary:primary.short_name,independent:independent.short_name,redirects:3};
+});
+await test('TV receiver on a phone and remote controls',async()=>{
+ await openSite(main+'/tv');
+ const result=await js(async()=>{
+   const q=s=>document.querySelector(s),visible=s=>!!q(s)?.offsetWidth;
+   for(let i=0;i<100&&(!visible('#tv-watch-launch')||!visible('#tv-cast-launch'));i++)await new Promise(r=>setTimeout(r,75));
+   if(visible('#tv-download')||!visible('#tv-open-app')||!visible('#tv-watch-launch')||!visible('#tv-cast-launch'))throw Error('Unexpected phone receiver controls');
+   if(document.documentElement.scrollWidth>innerWidth+1)throw Error('TV overflow');
+   const ev=new Event('beforeinstallprompt',{cancelable:true});
+   if(window.dispatchEvent(ev))throw Error('Phone offered a separate TV installation');
+   return {release:q('meta[name="aibi-release"]')?.content,phoneInstallSuppressed:true,watch:true,cast:true};
+ });
+ assert.equal(result.release,releases.get(main));
+ await openSite(main+'/remote');
+ const remote=await js(async()=>{
+   for(let i=0;i<100&& !document.querySelector('#setup')?.offsetWidth;i++)await new Promise(r=>setTimeout(r,60));
+   if(!document.querySelector('#setup')?.offsetWidth)throw Error('Remote guide missing');
+   return document.querySelector('meta[name="aibi-release"]')?.content;
+ });
+ assert.equal(remote,releases.get(main));
+ return {...result,remote:true};
+});
 await test('Six built-in playback checks',async()=>{
  await openSite(main+'/avatar-check');
  const rows=await js(async()=>{
@@ -623,6 +697,65 @@ await test('Independent, isolated 120-message rooms and receipts',async()=>{
    return {unfocusedReads:0,focusedReads:1,afterOptOut:0,operations:lab.writes.map(x=>x.action)};
  });
  return {...timing,...result};
+});
+// Simulate 503 errors in the disposable WebView only. No device connectivity settings are changed.
+function offline(on){
+ adb('shell','am','start','-W','--activity-single-top','-n','qa.sandbox.chat/.Lab','--ez','offline',String(on));
+}
+await test('Independent offline storage, repeated relaunch and reconnect',async()=>{
+ await send('Network.setBypassServiceWorker',{bypass:false});
+ try{
+   await openSite(other+'/install');
+   await openSite(other+'/app?local=1');
+   await js(async()=>{
+     if(!navigator.serviceWorker)throw Error('Missing service worker');
+     await Promise.race([navigator.serviceWorker.ready,new Promise((_,no)=>setTimeout(()=>no(Error('Service worker not ready')),45000))]);
+     const stored=await caches.match('/app');
+     if(!stored?.ok||!document.querySelector('#log')?.textContent.includes('Local sample 29'))throw Error('Guest storage or cache unavailable');
+   });
+   offline(true);
+   for(let n=0;n<2;n++){
+     await openSite(other+'/install');
+     await js(()=>{if(navigator.onLine||!document.querySelector('a[href="https://www.reson8.life/install"]'))throw Error('Offline install guide unavailable')});
+     await openSite(other+'/app');
+     const checks=await js(async()=>{
+       const q=s=>document.querySelector(s),wait=t=>new Promise(done=>setTimeout(done,t));
+       if(navigator.onLine||!navigator.serviceWorker.controller)throw Error('Expected controlled disconnected guest page');
+       if(q('#guest')?.offsetWidth)q('#guest').click();
+       for(let i=0;i<120&&!q('#log .download-file:enabled');i++)await wait(75);
+       if(!q('#log')?.textContent.includes('Local sample 29')||!q('#log .download-file:enabled'))throw Error('Missing prior text or photo');
+       const seen=q('#log').textContent.includes('Synthetic offline check');
+       if(!seen){
+          const input=q('#message');
+          input.value='Synthetic offline check';input.dispatchEvent(new Event('input',{bubbles:true}));
+          q('#compose').requestSubmit();
+          for(let i=0;i<80&&!q('#log').textContent.includes('Synthetic offline check');i++)await wait(60);
+       }
+       if(!q('#log').textContent.includes('Synthetic offline check'))throw Error('Offline write failed');
+       // The guest UI paints the newest rows before filling its first page.
+       for(let i=0;i<80&&document.querySelectorAll('#log .bubble').length<32;i++)await wait(60);
+       return {seen,items:document.querySelectorAll('#log .bubble').length};
+     });
+     assert.equal(checks.seen,n===1);
+     assert.equal(checks.items,32);
+   }
+ }finally{
+   offline(false);
+   await send('Network.setBypassServiceWorker',{bypass:true});
+ }
+ await openSite(other+'/install');
+ await openSite(other+'/app?local=1');
+ const count=await js(async()=>{
+   const q=s=>document.querySelector(s);
+   for(let i=0;i<120&&!q('#log .download-file:enabled');i++)await new Promise(r=>setTimeout(r,75));
+   if(!navigator.onLine||!q('#log')?.textContent.includes('Synthetic offline check')||!q('#log .download-file:enabled'))throw Error('Reconnect persistence failed');
+   for(let i=0;i<80&&document.querySelectorAll('#log .bubble').length<32;i++)await new Promise(r=>setTimeout(r,60));
+   return document.querySelectorAll('#log .bubble').length;
+ });
+ assert.equal(count,32);
+ const hits=adb('logcat','-d','-s','EntryCheck:I').split('Guest shell network unavailable').length-1;
+ assert(hits>=2,'Expected two offline interceptions by the service worker');
+ return {offlineShell503:hits,offlineLoads:2,items:count,photos:1,onlineRecovery:true};
 });
 socket.close();
 console.log('SUMMARY',JSON.stringify(results));
