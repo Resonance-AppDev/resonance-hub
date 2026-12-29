@@ -24,6 +24,18 @@ import android.webkit.*;
 import android.app.Activity;
 import android.view.WindowManager;
 public class Lab extends Activity {
+  // Move real Android window focus away from the visible WebView during the last check.
+  @Override public boolean dispatchKeyEvent(android.view.KeyEvent e){
+    if(e.getKeyCode()!=android.view.KeyEvent.KEYCODE_F1)return super.dispatchKeyEvent(e);
+    if(e.getAction()==android.view.KeyEvent.ACTION_UP){
+      android.app.Dialog cover=new android.app.Dialog(this);
+      cover.setTitle("Focus test");
+      cover.show();
+      cover.getWindow().setLayout(1,1);
+      cover.getWindow().setDimAmount(0);
+    }
+    return true;
+  }
   public void onCreate(android.os.Bundle state){
     super.onCreate(state);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -107,9 +119,12 @@ async function openSite(url){
 }
 await send('Page.enable');
 console.log('Device',await js(()=>navigator.userAgent));
-const results=[];
+const results=[],releases=new Map();
 for(const host of [main,other]){
  const {version,id}=await (await fetch(host+'/app-release.json',{cache:'no-store'})).json();
+ assert.match(id,/^[0-9a-f]{16}$/);
+ assert.match(version,host===main?/^v[0-9]+$/:/^independent-[0-9]+$/);
+ releases.set(host,id);
  console.log('RELEASE',host,version,id);
 }
 async function test(name,body){
@@ -150,7 +165,7 @@ await test('Six built-in playback checks',async()=>{
  });
  console.log('PLAYBACK',JSON.stringify(rows));
  assert.equal(rows.length,6);
- assert(rows.every(r=>r.moving>2&&r.stats.includes('played')&&r.stats.includes('0 buffering events')),'Missing playback or motion');
+ assert(rows.every(r=>r.moving>2&&r.stats.includes('played')&&r.stats.match(/\b0 buffering events\b/)),'Missing playback or motion');
  return rows.length;
 });
 await test('Device voice inventory',async()=>js(async()=>{
@@ -164,9 +179,12 @@ await test('Independent guest',async()=>{
    if(q('#guest')?.offsetWidth)q('#guest').click();
    for(let i=0;i<50&&!q('#message')?.offsetWidth;i++)await sleep(100);
    if(!q('#message')?.offsetWidth)throw Error('No composer');
+   const labels=new Map([['general','Ask Vega'],['ambassador','Ask Ambassador · Business'],['wisdom','Ask Knowledge-2-Wisdom'],
+     ['legal','Ask Legal-Eagle'],['marketing','Ask Ambassador · Sales'],['clarity','Ask Clarity']]);
    const mode=q('#mode'),choices=[];
    for(const pick of mode.options){
      mode.value=pick.value;mode.dispatchEvent(new Event('change',{bubbles:true}));choices.push(q('#ask-device').textContent);
+     if(choices.at(-1)!==labels.get(pick.value))throw Error('Wrong guest assistant for '+pick.value);
    }
    if(new Set(choices).size!==6)throw Error('Missing role '+choices.join(','));
    const times=[];
@@ -179,7 +197,7 @@ await test('Independent guest',async()=>{
       await new Promise(requestAnimationFrame);times.push(Math.round(performance.now()-start));
    }
    times.sort((a,b)=>a-b);
-   return {choices,localMessages:times.length,median:times[15],p95:times[28],camera:!!q('#take-chat-photo'),ask:q('#ask-device')?.innerText};
+   return {choices,localMessages:times.length,median:Math.round((times[14]+times[15])/2),p95:times[28],camera:!!q('#take-chat-photo'),ask:q('#ask-device')?.innerText};
  });
 });
 await test("Independent camera, review, cancellation",cameraTest);
@@ -260,10 +278,17 @@ await test('Main mobile opening and receipts',async()=>{
    adb('shell','input','tap','10','110');
    await pause(500);
  }
- console.log('FOCUS',await js(()=>({focus:document.hasFocus(),visibility:document.visibilityState,version:document.querySelector('meta[name="aibi-release"]')?.content})));
+ const focused=await js(()=>({focus:document.hasFocus(),visibility:document.visibilityState,version:document.querySelector('meta[name="aibi-release"]')?.content}));
+ console.log('FOCUS',focused);
+ assert(focused.focus&&focused.visibility==='visible','WebView must have native focus for positive receipt checks');
+ assert.equal(focused.version,releases.get(main),'Main site release changed during the run');
  const timing=await js(async()=>{
    const q=s=>document.querySelector(s),wait=n=>new Promise(done=>setTimeout(done,n)),frame=()=>new Promise(requestAnimationFrame);
    async function until(f){for(let i=0;i<150;i++){if(f())return;await wait(45)}throw Error('Control not ready '+f.toString().slice(0,80)+' '+window.bench?.errors?.slice(0,2))}
+   const identities=[
+     ['general','Vega · AiBi'],['wisdom','Knowledge-2-Wisdom AI'],['legal','Legal-Eagle AI'],
+     ['ambassador','Ambassador AI · Business'],['marketing','Ambassador AI · Marketing & Sales'],['clarity','Clarity AI']
+   ];
    const times=[],seen=new Set();let badges=0;
    for(let i=0;i<24;i++){
      const id='x'+i%6, row=()=>q('#overview-room-list [data-room="'+id+'"]');
@@ -273,7 +298,10 @@ await test('Main mobile opening and receipts',async()=>{
      await frame();
      times.push(Math.round(performance.now()-start));
      const speaker=q('#message-'+id+'q13 [data-circle="presenter"]')?.dataset.speaker;
-     if(speaker)seen.add(speaker);
+     const [key,title]=identities[i%6];
+     if(speaker!==key || q('#message-name-'+id+'q13')?.textContent!==title ||
+       !q('#message-'+id+'q13 .message-byline .sf-'+key))throw Error('Reply, presenter or portrait mismatch for '+key);
+     seen.add(speaker);
      if(i%4===0){
        await wait(1350);
        if(!q('[data-sent-receipt].is-read')&&i===0)await wait(3200);
@@ -284,8 +312,9 @@ await test('Main mobile opening and receipts',async()=>{
      }
      if(i<23){q('#back-to-directory').click();await until(()=>q('#overview-room-list'));await frame()}
    }
-   times.sort((a,b)=>a-b);
-   return {roles:[...seen],opens:times.length,median:times[12],p95:times[22],badges,...window.bench};
+   const median=a=>{a.sort((x,y)=>x-y);return Math.round((a[a.length/2-1]+a[a.length/2])/2)};
+   const firstSix=median(times.slice(0,6)),reopens=median(times.slice(6));
+   return {roles:[...seen],opens:times.length,firstSix,reopens,median:median(times),p95:times[22],badges,...window.bench};
  });
  console.log('OPEN',JSON.stringify(timing));
  assert.equal(timing.roles.length,6);
@@ -352,6 +381,49 @@ await test('Review to synthetic attachment endpoint',async()=>{
  assert.deepEqual(photo,{before:0,attempts:1,closed:true,jpeg:true,nonempty:true,caption:true,correctRoom:true});
  return photo;
 });
+await test('Visible but unfocused chat withholds reads until focus returns',async()=>{
+ await js(async()=>{
+   document.querySelector('#back-to-directory').click();
+   for(let n=0;n<120;n++){
+     if(document.querySelector('#overview-room-list [data-room="x6"]'))return;
+     await new Promise(r=>setTimeout(r,65));
+   }
+   throw Error('Fresh chat not available');
+ });
+ adb('shell','input','keyevent','KEYCODE_F1');
+ await pause(450);
+ try{
+   const covered=await js(async()=>{
+     const reads=window.testReads=[],forward=window.fetch;
+     window.fetch=(url,options)=>{
+       if(String(url)==='/api/rooms/x6/read'){
+         const p=JSON.parse(options.body);
+         reads.push({focused:document.hasFocus(),shared:p.share_receipts===true&&p.receipt_epoch===1,
+           newest:p.messages.includes('x6q15'),delay:Math.round(performance.now()-window.regainedAt)});
+       }
+       return forward(url,options);
+     };
+     const visible=()=>!document.hidden&&!document.hasFocus();
+     if(!visible())throw Error('Android dialog did not transfer focus');
+     document.querySelector('#overview-room-list [data-room="x6"]').click();
+     const latest=()=>document.querySelector('#message-x6q15 [data-read-message]');
+     for(let i=0;i<140&&!latest();i++)await new Promise(r=>setTimeout(r,65));
+     await new Promise(r=>setTimeout(r,1350));
+     const b=latest()?.getBoundingClientRect(),v=document.querySelector('#message-scroll')?.getBoundingClientRect();
+     if(!visible()||!b||!v||b.height<1||b.bottom>v.bottom+1||b.top<v.top)throw Error('Latest message not in unfocused viewport');
+     window.addEventListener('focus',e=>{if(e.target===window)window.regainedAt=performance.now()},true);
+     return reads.length;
+   });
+   assert.equal(covered,0,'A visible but unfocused chat sent an acknowledgement');
+ }finally{adb('shell','input','keyevent','KEYCODE_BACK')}
+ for(let i=0;i<35;i++){
+   const ack=await js(()=>window.testReads.find(row=>row.newest));
+   if(ack){assert(ack.focused&&ack.shared&&ack.delay>=430,'Early or invalid shared receipt');return {unfocused:0,afterFocus:ack}}
+   await pause(200);
+ }
+ throw Error('No receipt for the latest message after Android returned focus');
+});
 socket.close();
 console.log('SUMMARY',JSON.stringify(results));
 if(results.some(r=>r.failed))process.exitCode=1;
+
