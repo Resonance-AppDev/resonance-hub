@@ -220,7 +220,13 @@ function fixture(){
      return reply({owner:profile.id,people:[],epoch:1,visible:true,receipt_epoch:1,share_receipts:true,receipts:marks.map(id=>({id,count:1,version:0}))});
    }
    if(s.endsWith('/read')){stats.read++;const b=JSON.parse(options.body);if(b.share_receipts===true&&b.receipt_epoch===1&&b.messages.length)stats.shared++;return reply({room:s.split('/')[3],count:0})}
-   if(s.includes('/attachments'))stats.writes++;
+   if(s.includes('/attachments')){
+     stats.writes++;
+     const file=options.body.get('file'),caption=options.body.get('caption'),room=s.split('/')[3];
+     const data=new Uint8Array(await file.slice(0,3).arrayBuffer());
+     stats.photo={jpeg:file.type==='image/jpeg'&&data[0]===255&&data[1]===216&&data[2]===255,nonempty:file.size>200,caption:caption==='Local camera check',correctRoom:room==='x5'};
+     return reply({message:{room_id:room,id:'samplephoto',author_kind:'human',author_user_id:profile.id,message_kind:'file',file_name:'sample.jpg',file_type:file.type,file_size:file.size,body:'Photo',caption,created_at:stamp()}});
+   }
    if(s==='/api/reply-speech'){
      const {room,voice,message}=JSON.parse(options.body);
      stats.voices.push([room,voice,message]);
@@ -326,6 +332,25 @@ await test("Synthetic voice routing for each AI reply",async()=>{
  console.log('VOICE ROUTES',JSON.stringify(checks));
  assert.deepEqual(checks,['hannah','hannah','diana','daniel','troy','autumn'].map((v,i)=>['x'+i,v,'x'+i+'q13']));
  return checks.length;
+});
+await test('Review to synthetic attachment endpoint',async()=>{
+ const photo=await js(async()=>{
+   if(!window.bench||window.bench.writes!==0)throw Error('Unexpected attachment state');
+   const q=s=>document.querySelector(s),wait=t=>new Promise(resolve=>setTimeout(resolve,t));
+   const click=async s=>{for(let i=0;i<135;i++){const b=q(s);if(b&&b.offsetWidth&&!b.disabled){b.click();return}await wait(100)}throw Error("Unavailable "+s)};
+   await click('#take-chat-photo');
+   await click('#camera-shutter');
+   for(let i=0;i<80&&!q('#file-review[open] #file-caption');i++)await wait(100);
+   const caption=q('#file-review[open] #file-caption');
+   caption.value='Local camera check';caption.dispatchEvent(new Event('input',{bubbles:true}));
+   const before=window.bench.writes;
+   await click('#file-review[open] footer .btn-primary');
+   for(let i=0;i<80&&q('#file-review[open]');i++)await wait(100);
+   return {before,attempts:window.bench.writes,closed:!q('#file-review[open]'),...window.bench.photo};
+ });
+ console.log('PHOTO mock upload',JSON.stringify(photo));
+ assert.deepEqual(photo,{before:0,attempts:1,closed:true,jpeg:true,nonempty:true,caption:true,correctRoom:true});
+ return photo;
 });
 socket.close();
 console.log('SUMMARY',JSON.stringify(results));
