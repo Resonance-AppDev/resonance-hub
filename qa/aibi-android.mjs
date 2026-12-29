@@ -336,6 +336,7 @@ function fixture(){
    }
    if(s==='/api/rooms/x6/messages'&&options.method==='POST'){
      const data=JSON.parse(options.body),uid='qa'+stats.sent.length;
+     if(data.reply_to_message_id!=='x6q13')throw Error('Quote lost after switch');
      stats.sent.push(data.expected_assistant_key);
      return reply({message:{id:uid,room_id:'x6',body:'Local check',author_user_id:profile.id,author_kind:'human',created_at:stamp()}});
    }
@@ -516,13 +517,16 @@ await test('Visible but unfocused chat withholds reads until focus returns',asyn
  throw Error('No receipt after native focus '+JSON.stringify(await js(()=>window.testReads)));
 });
 // Change the assistant on the same thread. All writes stay in the local fixture.
-await test('Twelve same-chat changes and sends',async()=>{
+await test('Twelve same-chat changes with a quoted Vega reply',async()=>{
  const result=await js(async()=>{
    const q=s=>document.querySelector(s),tick=()=>new Promise(r=>setTimeout(r,55));
    async function waitFor(get,name){for(let i=0;i<135;i++){const v=get();if(v)return v;await tick()}throw Error('Missing '+name)}
    const tests=['wisdom','legal','clarity','marketing','ambassador','general'];
    for(let i=0;i<12;i++){
      const key=tests[i%6];
+     (await waitFor(()=>q('#message-x6q13 .message-actions summary'),'old reply menu')).click();
+     (await waitFor(()=>q('[data-reply-message="x6q13"]'),'quote older answer')).click();
+     await waitFor(()=>q('#reply-draft:not([hidden])'),'quoted reply draft');
      (await waitFor(()=>q('#mention-aibi:enabled'),'assistant')).click();
      (await waitFor(()=>q('dialog[open] [data-switch]'),'change')).click();
      const select=await waitFor(()=>q('#ai-panel [data-choices] select'),'picker');
@@ -530,13 +534,13 @@ await test('Twelve same-chat changes and sends',async()=>{
      (await waitFor(()=>q('#ai-panel .ai-apply:enabled'),'switch')).click();
      await waitFor(()=>!q('#ai-panel[open]')&&q('#choose-chat-ai .sf-'+key)&&q('#mention-aibi .sf-'+key),'new selection');
      if(!q('#message-name-x6q13')?.textContent.includes('Vega'))throw Error('Previous byline changed');
-     const f=q('#composer-input');f.value='@AiBi local check '+i;f.dispatchEvent(new Event('input',{bubbles:true}));
+     const f=q('#composer-input');f.value='Your thoughts on the earlier idea? '+i;f.dispatchEvent(new Event('input',{bubbles:true}));
      (await waitFor(()=>q('#send-message:enabled'),'synthetic send')).click();
      await waitFor(()=>window.bench.sent.length>i,'outgoing selection');
      if(window.bench.sent[i]!==key||window.bench.swaps[i]!==key)throw Error('Assistant mismatch');
      await tick();
    }
-   return {changes:window.bench.swaps.length,sends:window.bench.sent.length,previousByline:'Vega'};
+   return {changes:window.bench.swaps.length,sends:window.bench.sent.length,quotedId:'x6q13',previousByline:'Vega'};
  });
  assert.equal(result.changes,12);assert.equal(result.sends,12);
  return result;
