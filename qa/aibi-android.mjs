@@ -272,6 +272,9 @@ await test('One setup destination and stable Android launch paths',async()=>{
    const links=Array.from(document.links).map(a=>a.href);
    if(!links.includes('https://www.reson8.life/install')||!links.includes('https://www.reson8.life/tv')||!links.includes('https://www.aibi.reson8.life/app'))throw Error('Independent links changed');
    if(document.documentElement.scrollWidth>innerWidth+1)throw Error('Independent overflow');
+   const app=Array.from(document.links).find(a=>a.textContent.trim()==='Open Independent');
+   const mainSetup=Array.from(document.links).find(a=>a.textContent.trim()==='Main AiBi setup');
+   if(!app||!mainSetup||app.getBoundingClientRect().top>=mainSetup.getBoundingClientRect().top)throw Error('Independent setup order');
  });
  return {...setup,primary:primary.short_name,independent:independent.short_name,redirects:3};
 });
@@ -370,7 +373,14 @@ await test('Independent guest',async()=>{
       await new Promise(requestAnimationFrame);times.push(Math.round(performance.now()-start));
    }
    times.sort((a,b)=>a-b);
-   return {choices,localMessages:times.length,median:Math.round((times[14]+times[15])/2),p95:times[28],camera:!!q('#take-chat-photo'),ask:q('#ask-device')?.innerText};
+   const msg=q('#message');msg.value='Synthetic unsent draft';msg.dispatchEvent(new Event('input',{bubbles:true}));
+   q('#workspace-menu').open=true;q('#exit').click();await sleep(200);
+   const stay=[...document.querySelectorAll('dialog[open] button')].find(el=>el.textContent==='Stay');
+   if(!stay)throw Error('Missing discard warning');
+   stay.click();await sleep(150);
+   if(q('#message')?.value!=='Synthetic unsent draft')throw Error('Guest draft lost after Stay');
+   msg.value='';msg.dispatchEvent(new Event('input',{bubbles:true}));msg.blur();
+   return {protectedDraft:true,choices,localMessages:times.length,median:Math.round((times[14]+times[15])/2),p95:times[28],camera:!!q('#take-chat-photo'),ask:q('#ask-device')?.innerText};
  });
 });
 await test("Independent camera, review, cancellation",cameraTest);
@@ -626,6 +636,8 @@ await test('Twelve same-chat changes with a quoted Vega reply',async()=>{
      (await waitFor(()=>q('#message-x6q13 .message-actions summary'),'old reply menu')).click();
      (await waitFor(()=>q('[data-reply-message="x6q13"]'),'quote older answer')).click();
      await waitFor(()=>q('#reply-draft:not([hidden])'),'quoted reply draft');
+     const draft='Your thoughts on the earlier idea? '+i;
+     const original=q('#composer-input');original.value=draft;original.dispatchEvent(new Event('input',{bubbles:true}));
      (await waitFor(()=>q('#mention-aibi:enabled'),'assistant')).click();
      (await waitFor(()=>q('dialog[open] [data-switch]'),'change')).click();
      const select=await waitFor(()=>q('#ai-panel [data-choices] select'),'picker');
@@ -633,7 +645,10 @@ await test('Twelve same-chat changes with a quoted Vega reply',async()=>{
      (await waitFor(()=>q('#ai-panel .ai-apply:enabled'),'switch')).click();
      await waitFor(()=>!q('#ai-panel[open]')&&q('#choose-chat-ai .sf-'+key)&&q('#mention-aibi .sf-'+key),'new selection');
      if(!q('#message-name-x6q13')?.textContent.includes('Vega'))throw Error('Previous byline changed');
-     const f=q('#composer-input');f.value='Your thoughts on the earlier idea? '+i;f.dispatchEvent(new Event('input',{bubbles:true}));
+     const f=q('#composer-input');if(f.value!==draft)throw Error('Draft changed');
+     if(document.activeElement!==q('#mention-aibi'))throw Error('Assistant did not restore focus');
+     const rect=f.getBoundingClientRect(),mid=document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);
+     if(mid!==f)throw Error('Draft covered by '+mid?.tagName);
      (await waitFor(()=>q('#send-message:enabled'),'synthetic send')).click();
      await waitFor(()=>window.bench.sent.length>i,'outgoing selection');
      if(window.bench.sent[i]!==key||window.bench.swaps[i]!==key)throw Error('Assistant mismatch');
