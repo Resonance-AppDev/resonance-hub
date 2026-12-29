@@ -164,6 +164,13 @@ const pin='disposable-test-only';
 run('keytool','-genkeypair','-keystore','temp.p12','-alias','test','-keyalg','RSA','-keysize','2048','-validity','2','-storepass',pin,'-keypass',pin,'-dname','CN=Disposable Emulator');
 build('apksigner','sign','--ks','temp.p12','--ks-pass','pass:'+pin,'aligned.apk');
 console.log(adb('install','-g','aligned.apk'));
+// Keep the public app unchanged. On the disposable CI virtual devices,
+ // compare WebRTC's software path against the emulator MediaCodec failures.
+ // Actual decoder implementations are reported from RTCStats per direction.
+if(adb('shell','getprop','ro.kernel.qemu')==='1'||adb('shell','getprop','ro.boot.qemu')==='1'){
+  console.log('Virtual device only: requesting software WebRTC decode');
+  adb('shell', 'test -f /data/local/tmp/webview-command-line || echo "_ --disable-webrtc-hw-decoding" > /data/local/tmp/webview-command-line');
+}
 adb('shell','wm','dismiss-keyguard');
 adb('shell','am','start','-W','-n','qa.sandbox.chat/.Lab');
 await pause(1500);
@@ -884,10 +891,12 @@ async function mediaLab(){
    await until(()=>local&&local.connectionState==='connected'&&remote.connectionState==='connected','peer connection',185);
    const a=await until(()=>c&&[...c.links.values()][0]?.audio,'incoming player');
    await until(()=>!a.paused&&a.srcObject?.getAudioTracks()[0]&&!a.muted,'phone playback');
+   const startMedia=performance.now();
    const media=await until(async()=>{
      const up=await inbound(remote),down=await inbound(local);
      last={up,down,ctx:ctx.state,remotePaused:remoteAudio.paused,localPaused:a.paused};if(up.energy&&down.energy&&(!video||up.frames>2&&down.frames>2))return {kind:phase,up,down}
    },'bidirectional media',260);
+   media.readyMs=Math.round(performance.now()-startMedia);
    if(video){
      const a0=media.up.frames,b0=media.down.frames;
      const started=performance.now();
@@ -953,7 +962,7 @@ await test('Live call controls, duplex WebRTC and three TV sound round trips',as
    const choices=await js(()=>RTCRtpSender.getCapabilities('video').codecs.map(c=>c.mimeType.split('/')[1].toUpperCase()));
    console.log('DEVICES VIDEO',JSON.stringify([...new Set(choices)]));
    const attempts=[];
-   for(const codec of ['native',...['VP9','H264'].filter(name=>choices.includes(name))]){
+   for(const codec of ['native',...['VP9'].filter(name=>choices.includes(name))]){
      if(codec!=='native')await openSite(main+'/app?auth=signup&test=localMedia&videoTest='+codec);
      try{data=await js(mediaLab);break}catch(e){
        attempts.push(codec);
