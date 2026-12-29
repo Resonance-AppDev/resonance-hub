@@ -164,13 +164,6 @@ const pin='disposable-test-only';
 run('keytool','-genkeypair','-keystore','temp.p12','-alias','test','-keyalg','RSA','-keysize','2048','-validity','2','-storepass',pin,'-keypass',pin,'-dname','CN=Disposable Emulator');
 build('apksigner','sign','--ks','temp.p12','--ks-pass','pass:'+pin,'aligned.apk');
 console.log(adb('install','-g','aligned.apk'));
-// Keep the public app unchanged. On the disposable CI virtual devices,
- // compare WebRTC's software path against the emulator MediaCodec failures.
- // Actual decoder implementations are reported from RTCStats per direction.
-if(adb('shell','getprop','ro.kernel.qemu')==='1'||adb('shell','getprop','ro.boot.qemu')==='1'){
-  console.log('Virtual device only: requesting software WebRTC decode');
-  adb('shell', 'test -f /data/local/tmp/webview-command-line || echo "_ --disable-webrtc-hw-decoding" > /data/local/tmp/webview-command-line');
-}
 adb('shell','wm','dismiss-keyguard');
 adb('shell','am','start','-W','-n','qa.sandbox.chat/.Lab');
 await pause(1500);
@@ -397,10 +390,20 @@ await test("Store synthetic picture in local guest chat",async()=>{
    const q=s=>document.querySelector(s),wait=t=>new Promise(done=>setTimeout(done,t));
    const click=async s=>{for(let i=0;i<145;i++){const b=q(s);if(b&&b.offsetWidth&&!b.disabled){b.click();return}await wait(100)}throw Error("Unavailable "+s)};
    await click('#take-chat-photo');
+   let retriedCamera=false;
+   for(let t=0;t<150;t++){
+     if(q('#capture-photo')?.offsetWidth)break;
+     const b=q('#retry-camera');
+     if(!retriedCamera&&b?.offsetWidth&&!b.disabled){
+       retriedCamera=true;await wait(500);b.click()
+     }
+     await wait(100)
+   }
+   if(!q('#capture-photo')?.offsetWidth)throw Error("Camera unavailable after reopen. Retry offered: "+retriedCamera);
    await click('#capture-photo');
    await click('#file-review[open] #send-files');
    for(let i=0;i<100&&!q('.bubble .download-file:enabled');i++)await wait(100);
-   return {localAttachments:document.querySelectorAll('.bubble .download-file:enabled').length,dialogClosed:!q('#file-review[open]')};
+   return {retriedCamera,localAttachments:document.querySelectorAll('.bubble .download-file:enabled').length,dialogClosed:!q('#file-review[open]')};
  });
  console.log("PHOTO guest",JSON.stringify(result));
  assert(result.localAttachments===1&&result.dialogClosed);
@@ -866,7 +869,11 @@ async function mediaLab(){
    c=control=local=answer=telemetry=null;remote=pc();phase=video?'video':'voice';
    if(video){
      // Disposable emulator camera only, the same synthetic moving source in both directions.
-     camera=await capture.call(navigator.mediaDevices,{audio:false,video:{width:{ideal:320},height:{ideal:240},frameRate:{ideal:12}}});
+     // Retest the normal path first. VP9 also exercises a standard VGA camera profile.
+     const profile=codec==='VP9'?[640,480,15]:[320,240,12];
+     camera=await capture.call(navigator.mediaDevices,{audio:false,video:{width:{ideal:profile[0]},height:{ideal:profile[1]},frameRate:{ideal:profile[2]}}});
+     const {width,height,frameRate}=camera.getVideoTracks()[0].getSettings();
+     stats.source={width,height,frameRate};
      tracks.push(...camera.getTracks());
    }
    const s=sample(780,video);
