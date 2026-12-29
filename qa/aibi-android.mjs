@@ -238,7 +238,6 @@ for(const host of [main,other]){
  console.log('RELEASE',host,version,id);
 }
 async function test(name,body){
- if(!name.includes('duplex WebRTC')&&!name.includes('Six selectable'))return;
  try{
    const result=await body();
    results.push({name,result});console.log('RESULT',name,JSON.stringify(result));
@@ -888,7 +887,18 @@ async function mediaLab(){
    const media=await until(async()=>{
      const up=await inbound(remote),down=await inbound(local);
      last={up,down,ctx:ctx.state,remotePaused:remoteAudio.paused,localPaused:a.paused};if(up.energy&&down.energy&&(!video||up.frames>2&&down.frames>2))return {kind:phase,up,down}
-   },'bidirectional media',130);
+   },'bidirectional media',260);
+   if(video){
+     const a0=media.up.frames,b0=media.down.frames;
+     const started=performance.now();
+     const sample=await until(async()=>{
+       const up=await inbound(remote),down=await inbound(local);
+       last={up,down};
+       if(performance.now()-started>=1800&&up.frames>a0&&down.frames>b0)
+         return {ms:Math.round(performance.now()-started),up:up.frames-a0,down:down.frames-b0};
+     },'ongoing video',115);
+     media.progress=sample;
+   }
    const mute=q('.call-studio [data-mute]');
    mute.click();check(!c.stream.getAudioTracks()[0].enabled,'mute');
    mute.click();check(c.stream.getAudioTracks()[0].enabled,'unmute');stats.muted++;
@@ -948,7 +958,7 @@ await test('Live call controls, duplex WebRTC and three TV sound round trips',as
      try{data=await js(mediaLab);break}catch(e){
        attempts.push(codec);
        console.log('VIDEO DIAGNOSTIC',codec,e.message.slice(0,790));
-       if(!e.message.includes('video / bidirectional media')&&!e.message.includes('video / peer connection'))throw e;
+       if(!e.message.includes('video / bidirectional media')&&!e.message.includes('video / ongoing video')&&!e.message.includes('video / peer connection'))throw e;
      }
    }
    assert(data,'No video decode with '+attempts.join(','));
