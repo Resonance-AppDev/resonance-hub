@@ -19,27 +19,81 @@ writeFileSync('AndroidManifest.xml',`<manifest xmlns:android="http://schemas.and
     <activity android:name=".Lab" android:exported="true" />
   </application>
 </manifest>`);
+const independentFixture=`// A fresh, empty set of opt-ins per room. No SDK, no account and no persistence.
+const own='testActor',peer='testReader',origin=Date.now()-500000;
+const at=ms=>({toMillis:()=>ms,seconds:Math.floor(ms/1000),nanoseconds:(ms%1000)*1000000,isEqual:v=>v?.toMillis()===ms});
+const rooms=Array.from({length:6},(_,i)=>({id:'00000000-0000-4000-8000-00000000000'+i,
+ name:'Test room '+i,owner:own,members:[own,peer],created:at(origin),opened:false}));
+const views=new Map(),writes=[];
+function row(i,n,uid,time){
+ return {id:'Q'+String(i)+String(n).padStart(18,'0'),uid,time,sent:at(time),kind:'message',text:'Local '+i+' / '+n};
+}
+for(let i=0;i<rooms.length;i++)views.set(rooms[i].id,{
+ messages:Array.from({length:120},(_,n)=>row(i,n,n%2?peer:own,origin+1000*n)),
+ receipts:new Map(),i
+});
+export function session(fn){queueMicrotask(()=>fn({uid:own,email:'test@example.invalid'}));return ()=>{}}
+export async function list(){return rooms}
+function listen(id,cb,key,initial){
+ const view=views.get(id);view[key]=cb;
+ queueMicrotask(()=>{if(view[key]===cb)initial(view)});
+ return ()=>{if(view[key]===cb)delete view[key]};
+}
+function publish(v){v.status?.(new Map(v.receipts))}
+export function watch(id,cb){return listen(id,cb,'rows',v=>cb(v.messages.slice(),true))}
+export function watchReceipts(id,cb){return listen(id,cb,'status',publish)}
+export async function updateReceipts(id,uid,expected,action,ids,valid){
+ const v=views.get(id),prev=v?.receipts.get(uid);
+ const ok=Boolean(v&&uid===own&&valid()&&(action==='enable'?!prev:prev?.since.isEqual(expected)));
+ writes.push({i:v?.i,action,ids:[...(ids||[])],focused:document.hasFocus(),ok});
+ if(!ok)throw Error('Invalid fixture operation');
+ if(action==='enable')v.receipts.set(uid,{since:at(Date.now()),seen:{}});
+ else if(action==='disable')v.receipts.delete(uid);
+ else if(action==='read'){
+   const seen={...prev.seen};
+   for(const k of ids)seen[k]=true;
+   v.receipts.set(uid,{since:prev.since,seen});
+ }else throw Error('Unknown fixture operation');
+ queueMicrotask(()=>publish(v));
+}
+const first=views.get(rooms[0].id);
+window.receiptLab={
+ writes,
+ state:()=>first.receipts.get(own),
+ readByPeer(enabled){
+   if(enabled)first.receipts.set(peer,{since:at(origin),seen:{[first.messages[118].id]:true}});
+   else first.receipts.delete(peer);
+   publish(first);
+ },
+ incoming(confirmed=true){
+   const m=row(0,first.messages.length,peer,Date.now());
+   first.messages.push(m);first.rows(first.messages.slice(),confirmed);return m.id;
+ },
+ confirm(){first.rows(first.messages.slice(),true)}
+};
+`;
 writeFileSync('Lab.java',`package qa.sandbox.chat;
 import android.webkit.*;
 import android.app.Activity;
 import android.view.WindowManager;
 public class Lab extends Activity {
-  // Move real Android window focus away from the visible WebView during the last check.
-  @Override public boolean dispatchKeyEvent(android.view.KeyEvent e){
-    if(e.getKeyCode()!=android.view.KeyEvent.KEYCODE_F1)return super.dispatchKeyEvent(e);
-    if(e.getAction()==android.view.KeyEvent.ACTION_UP){
-      android.app.Dialog cover=new android.app.Dialog(this);
-      cover.setTitle("Focus test");
-      cover.show();
-      cover.getWindow().setLayout(1,1);
-      cover.getWindow().setDimAmount(0);
+  WebView w;
+  android.widget.Button sibling;
+  @Override protected void onNewIntent(android.content.Intent intent){
+    super.onNewIntent(intent);
+    boolean chat=intent.getBooleanExtra("focusChat",true);
+    if(chat){
+      w.setFocusable(true);w.setFocusableInTouchMode(true);w.requestFocus();
+    }else{
+      sibling.requestFocus();
+      w.setFocusable(false);
     }
-    return true;
+    android.util.Log.i("TestFocus","WebView "+w.hasFocus()+" native control "+sibling.hasFocus());
   }
   public void onCreate(android.os.Bundle state){
     super.onCreate(state);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-    WebView w=new WebView(this);
+    w=new WebView(this);
     WebView.setWebContentsDebuggingEnabled(true);
     w.getSettings().setJavaScriptEnabled(true);
     w.getSettings().setDomStorageEnabled(true);
@@ -49,6 +103,10 @@ public class Lab extends Activity {
       public WebResourceResponse shouldInterceptRequest(WebView v,WebResourceRequest r){
         android.net.Uri uri=r.getUrl();
         if(!"https".equals(uri.getScheme()))return null;
+        if("GET".equals(r.getMethod()) && "www.aibi.reson8.life".equals(uri.getHost()) && "/firebase.js".equals(uri.getPath())){
+          byte[] fixture=android.util.Base64.decode("${Buffer.from(independentFixture).toString('base64')}",android.util.Base64.DEFAULT);
+          return new WebResourceResponse("application/javascript","UTF-8",new java.io.ByteArrayInputStream(fixture));
+        }
         if("GET".equals(r.getMethod()) && ("www.reson8.life".equals(uri.getHost()) || "www.aibi.reson8.life".equals(uri.getHost())) && !uri.getPath().startsWith("/api/"))return null;
         return new WebResourceResponse("text/plain","UTF-8",new java.io.ByteArrayInputStream(new byte[0]));
       }
@@ -62,7 +120,13 @@ public class Lab extends Activity {
     });
     w.setFocusable(true);
     w.setFocusableInTouchMode(true);
-    setContentView(w);
+    android.widget.FrameLayout frame=new android.widget.FrameLayout(this);
+    frame.addView(w,new android.widget.FrameLayout.LayoutParams(-1,-1));
+    sibling=new android.widget.Button(this);
+    sibling.setFocusable(true);sibling.setFocusableInTouchMode(true);
+    sibling.setContentDescription("Native focus control");
+    frame.addView(sibling,new android.widget.FrameLayout.LayoutParams(3,3));
+    setContentView(frame);
     w.requestFocus();
     w.loadUrl("about:blank");
   }
@@ -117,7 +181,20 @@ async function openSite(url){
   }
   throw Error('Navigation failed: '+url);
 }
+// Transfer focus to a sibling Android control in the same foreground activity.
+async function nativeFocus(active){
+ adb('shell','am','start','-W','--activity-single-top','-n','qa.sandbox.chat/.Lab','--ez','focusChat',String(active));
+ for(let n=0;n<18;n++){
+   await pause(135);
+   const state=await js(()=>({focused:document.hasFocus(),visibility:document.visibilityState}));
+   if(state.focused===active&&state.visibility==='visible'){console.log('NATIVE FOCUS',JSON.stringify(state));return}
+ }
+ console.log('Control',adb('logcat','-d','-t','400','-s','TestFocus:I').slice(-220));
+ throw Error('Visible WebView did not reach focus state '+active);
+}
 await send('Page.enable');
+await send('Network.enable');
+await send('Network.setBypassServiceWorker',{bypass:true});
 console.log('Device',await js(()=>navigator.userAgent));
 const results=[],releases=new Map();
 for(const host of [main,other]){
@@ -179,6 +256,7 @@ await test('Independent guest',async()=>{
    if(q('#guest')?.offsetWidth)q('#guest').click();
    for(let i=0;i<50&&!q('#message')?.offsetWidth;i++)await sleep(100);
    if(!q('#message')?.offsetWidth)throw Error('No composer');
+   if(q('#receipt-setting')?.offsetWidth||q('#log .delivery')||window.receiptLab)throw Error('Unexpected guest receipts');
    const labels=new Map([['general','Ask Vega'],['ambassador','Ask Ambassador · Business'],['wisdom','Ask Knowledge-2-Wisdom'],
      ['legal','Ask Legal-Eagle'],['marketing','Ask Ambassador · Sales'],['clarity','Ask Clarity']]);
    const mode=q('#mode'),choices=[];
@@ -390,13 +468,12 @@ await test('Visible but unfocused chat withholds reads until focus returns',asyn
    }
    throw Error('Fresh chat not available');
  });
- adb('shell','input','keyevent','KEYCODE_F1');
- await pause(450);
  try{
+   await nativeFocus(false);
    const covered=await js(async()=>{
      const reads=window.testReads=[],forward=window.fetch;
      window.fetch=(url,options)=>{
-       if(String(url)==='/api/rooms/x6/read'){
+       if(new URL(url.url||url,location.origin).pathname==='/api/rooms/x6/read'){
          const p=JSON.parse(options.body);
          reads.push({focused:document.hasFocus(),shared:p.share_receipts===true&&p.receipt_epoch===1,
            newest:p.messages.includes('x6q15'),delay:Math.round(performance.now()-window.regainedAt)});
@@ -404,7 +481,7 @@ await test('Visible but unfocused chat withholds reads until focus returns',asyn
        return forward(url,options);
      };
      const visible=()=>!document.hidden&&!document.hasFocus();
-     if(!visible())throw Error('Android dialog did not transfer focus');
+     if(!visible())throw Error('Unexpected return to Android WebView');
      document.querySelector('#overview-room-list [data-room="x6"]').click();
      const latest=()=>document.querySelector('#message-x6q15 [data-read-message]');
      for(let i=0;i<140&&!latest();i++)await new Promise(r=>setTimeout(r,65));
@@ -415,13 +492,92 @@ await test('Visible but unfocused chat withholds reads until focus returns',asyn
      return reads.length;
    });
    assert.equal(covered,0,'A visible but unfocused chat sent an acknowledgement');
- }finally{adb('shell','input','keyevent','KEYCODE_BACK')}
+ }finally{await nativeFocus(true)}
  for(let i=0;i<35;i++){
    const ack=await js(()=>window.testReads.find(row=>row.newest));
    if(ack){assert(ack.focused&&ack.shared&&ack.delay>=430,'Early or invalid shared receipt');return {unfocused:0,afterFocus:ack}}
    await pause(200);
  }
- throw Error('No receipt for the latest message after Android returned focus');
+ throw Error('No receipt after native focus '+JSON.stringify(await js(()=>window.testReads)));
+});
+// Exercise the deployed signed-in UI with an in-memory transport and no live identity.
+await test('Independent, isolated 120-message rooms and receipts',async()=>{
+ await openSite(other+'/app?receipt-lab=1');
+ const timing=await js(async()=>{
+   const q=s=>document.querySelector(s),frame=()=>new Promise(requestAnimationFrame),wait=t=>new Promise(f=>setTimeout(f,t));
+   async function until(check,why){
+     for(let n=0;n<260;n++){if(check())return;await frame()}
+     throw Error('Independent: '+why);
+   }
+   const active=i=>q('#log .bubble:last-child')?.textContent.includes('Local '+i+' / 119');
+   const shared=q('#share-reads'),panel=q('#receipt-setting'),picker=q('#rooms');
+   if(!panel||!shared)throw Error('Independent receipt controls missing');
+   await until(()=>window.receiptLab&&active(0)&&!shared.disabled,'local adapter / receipt panel not ready');
+   const lab=window.receiptLab,times=[];
+   for(let n=1;n<=24;n++){
+     const i=n%6,start=performance.now();
+     picker.selectedIndex=i;picker.dispatchEvent(new Event('change',{bubbles:true}));
+     await until(()=>active(i),'wrong conversation');
+     await frame();times.push(Math.round(performance.now()-start));
+   }
+   await until(()=>!shared.disabled&&q('#log .mine:last-of-type, #log .mine .delivery'),'delivery badge');
+   const badge=()=>Array.from(document.querySelectorAll('#log .mine')).at(-1)?.querySelector('.delivery');
+   await until(()=>/sent/i.test(badge()?.textContent),'newest outgoing missing Sent');
+   if(!panel.offsetWidth||shared.checked||lab.writes.length)throw Error('Default opt-out failed');
+   const toggle=async on=>{
+     panel.scrollIntoView({block:'center'});
+     if(!panel.open)panel.querySelector('summary').click();
+     await until(()=>shared.offsetWidth&&!shared.disabled,'sharing control unavailable');
+     if(shared.checked===on)throw Error('Unexpected opt-in state');
+     shared.click();
+     await until(()=>!!lab.state()===on&&shared.checked===on&&!shared.disabled,'setting change');
+     if(panel.open)panel.querySelector('summary').click();
+   };
+   const latest=async()=>{
+     const log=q('#log');log.scrollTop=log.scrollHeight;log.scrollIntoView({block:'center'});
+     await frame();await frame();
+     const row=log.lastElementChild.getBoundingClientRect(),box=log.getBoundingClientRect();
+     if(row.height<1||row.top<Math.max(0,box.top)-1||row.bottom>Math.min(innerHeight,box.bottom)+1)throw Error('Latest row outside viewport');
+   };
+   window.receiptTest={wait,until,toggle,latest};
+   await toggle(true);
+   await latest();
+   lab.readByPeer(true);
+   await until(()=>badge()?.classList.contains('read')&&/read/i.test(badge()?.textContent),'peer read label missing');
+   lab.readByPeer(false);
+   await until(()=>!badge()?.classList.contains('read')&&/sent/i.test(badge()?.textContent),'withdrawn peer receipt still visible');
+   await wait(1400);
+   if(lab.writes.length!==1||lab.writes[0].action!=='enable')throw Error('Earlier messages shared retroactively');
+   window.receiptId=lab.incoming(false);
+   await latest();await wait(1350);
+   if(lab.writes.length!==1)throw Error('Unconfirmed snapshot acknowledged');
+   times.sort((a,b)=>a-b);
+   return {opens:times.length,medianMs:Math.round((times[11]+times[12])/2),p95Ms:times[22],oldReads:0,unconfirmedReads:0,peerBadge:'Sent / Read / Sent'};
+ });
+ console.log('INDEPENDENT OPEN',JSON.stringify(timing));
+ try{
+   await nativeFocus(false);
+   await js(async()=>{
+     const {latest,wait}=window.receiptTest;
+     const covered=()=>!document.hidden&&!document.hasFocus();
+     if(!covered())throw Error('Unexpected return to Android WebView');
+     window.receiptLab.confirm();
+     await latest();await wait(1350);
+     if(!covered()||window.receiptLab.writes.length!==1)throw Error('Independent background read or unexpected focus');
+   });
+ }finally{await nativeFocus(true)}
+ const result=await js(async()=>{
+   const {latest,wait,toggle,until}=window.receiptTest,lab=window.receiptLab;
+   await until(()=>lab.state()?.seen[window.receiptId],'receipt missing after focus');
+   await wait(700);
+   const ack=lab.writes[1];
+   if(lab.writes.length!==2||!ack.ok||ack.action!=='read'||ack.i!==0||ack.ids.length!==1||ack.ids[0]!==window.receiptId||!ack.focused)throw Error('Wrong or duplicate acknowledgement');
+   await toggle(false);
+   lab.incoming();await latest();await wait(1400);
+   if(lab.writes.length!==3||lab.writes[2].action!=='disable'||lab.state())throw Error('Opt-out failed');
+   return {unfocusedReads:0,focusedReads:1,afterOptOut:0,operations:lab.writes.map(x=>x.action)};
+ });
+ return {...timing,...result};
 });
 socket.close();
 console.log('SUMMARY',JSON.stringify(results));
