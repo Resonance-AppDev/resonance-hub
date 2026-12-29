@@ -1,0 +1,46 @@
+name: AiBi · Android browser checks
+on:
+  push:
+    branches: [qa/aibi-android-20261229-867]
+    paths: [qa/aibi-android.mjs]
+permissions:
+  contents: read
+jobs:
+  android:
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [34, 35]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      API: ${{ matrix.api }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: qa/aibi-android.mjs
+          sparse-checkout-cone-mode: false
+      - name: Start a disposable Android phone with an emulated camera
+        run: |
+          set -eu
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          IMG="system-images;android-$API;google_apis;x86_64"
+          sdkmanager --install "$IMG" "build-tools;35.0.0" "platforms;android-35" "platform-tools" "emulator" > "$RUNNER_TEMP/sdk.txt"
+          echo no | avdmanager create avd -n lab -k "$IMG" -d pixel_5 --force
+          nohup emulator -avd lab -no-window -no-boot-anim -no-snapshot -no-audio -gpu swiftshader_indirect -camera-back emulated -camera-front none -cores 2 -memory 3072 > "$RUNNER_TEMP/phone.log" 2>&1 < /dev/null &
+          timeout 250 adb wait-for-device || { tail -30 "$RUNNER_TEMP/phone.log"; exit 1; }
+          timeout 270 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
+          adb shell input keyevent 82
+          adb shell wm size 1080x2160
+          adb shell wm density 440
+          adb shell getprop ro.build.version.release
+          adb shell cmd webviewupdate getCurrentWebViewPackage || true
+      - name: Exercise public sites with isolated synthetic chats
+        run: node qa/aibi-android.mjs
+      - name: Stop emulator
+        if: always()
+        run: timeout 20 adb emu kill || true
