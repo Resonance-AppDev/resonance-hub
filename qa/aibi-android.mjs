@@ -767,6 +767,10 @@ async function mediaLab(){
    throw Error(why);
  }
  const Native=RTCPeerConnection;
+ const preferVideo=t=>{
+   const codecs=RTCRtpSender.getCapabilities('video').codecs.filter(x=>/video\/(VP8|rtx|red|ulpfec)$/i.test(x.mimeType));
+   if(codecs.some(x=>/vp8$/i.test(x.mimeType)))t.setCodecPreferences(codecs);
+ };
  const peers=[],tracks=[],sources=[],timers=[],ctx=new AudioContext();
  const stats={cycles:0,muted:0,leaves:0,rounds:[]};
  const check=(ok,msg)=>{if(!ok)throw Error(msg)};
@@ -782,11 +786,13 @@ async function mediaLab(){
  };
  const inbound=async p=>{
    let audio=0,frames=0,packets=0,vpackets=0;
-   for(const v of (await p.getStats()).values())if(v.type==='inbound-rtp'){
+   const diag={},report=await p.getStats();
+   for(const v of report.values())if(v.type==='outbound-rtp'&&(v.kind||v.mediaType)==='video')Object.assign(diag,{encoded:v.framesEncoded,encoder:v.encoderImplementation,fps:v.framesPerSecond,codec:report.get(v.codecId)?.mimeType,quality:v.qualityLimitationReason});
+   for(const v of report.values())if(v.type==='inbound-rtp'){
      if((v.kind||v.mediaType)==='audio'){audio+=v.totalAudioEnergy||0;packets+=v.packetsReceived||0}
-     if((v.kind||v.mediaType)==='video'){frames+=v.framesDecoded||0;vpackets+=v.packetsReceived||0}
+     if((v.kind||v.mediaType)==='video'){Object.assign(diag,{decoder:v.decoderImplementation,received:v.framesReceived,lost:v.packetsLost,keys:v.keyFramesDecoded,dropped:v.framesDropped,pli:v.pliCount});frames+=v.framesDecoded||0;vpackets+=v.packetsReceived||0}
    }
-   return {energy:Math.round(audio*1000000),frames,packets,vpackets}
+   return {energy:Math.round(audio*1000000),frames,packets,vpackets,diag}
  };
  let remoteAudio,last,telemetry;let c,control,button,remote,answer,local,remoteVideo,phase,fixtureProblem;
  const baseFetch=window.fetch;
@@ -801,7 +807,7 @@ async function mediaLab(){
    if(offer&&!answer){
      try{
        await remote.setRemoteDescription({type:'offer',sdp:offer.sdp});
-       for(const t of remote.getTransceivers())if(t.receiver.track.kind==='video')t.direction='sendrecv';
+       for(const t of remote.getTransceivers())if(t.receiver.track.kind==='video'){t.direction='sendrecv';preferVideo(t)}
        await remote.setLocalDescription(await remote.createAnswer());await gather(remote);
        answer={type:'answer',generation:offer.generation,sdp:remote.localDescription.sdp};
      }catch(e){fixtureProblem=e.name;throw e}
@@ -818,7 +824,7 @@ async function mediaLab(){
  window.AiBiCastCallSound=(call,b,...args)=>{c=call;button=b;control=sound(call,b,...args);return control};
  const capture=navigator.mediaDevices.getUserMedia;
  Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:async opts=>sample(420,!!opts.video)});
- window.RTCPeerConnection=class extends Native{constructor(){super({iceServers:[],bundlePolicy:'max-bundle'});local=this;peers.push(this)}};
+ window.RTCPeerConnection=class extends Native{constructor(){super({iceServers:[],bundlePolicy:'max-bundle'});local=this;peers.push(this)}async createOffer(...args){for(const t of this.getTransceivers())if(t.receiver.track.kind==='video')preferVideo(t);return super.createOffer(...args)}};
  let receiver;
  try{
   for(const video of [false,true]){
@@ -830,7 +836,7 @@ async function mediaLab(){
    }
    const s=sample(780,video);
    for(const t of s.getTracks())remote.addTrack(t,s);
-   remoteVideo=document.createElement('video');remoteVideo.muted=true;remoteVideo.playsInline=true;
+   remoteVideo=document.createElement('video');remoteVideo.style.cssText='position:fixed;top:4px;left:4px;width:125px;height:95px;z-index:2147483646;pointer-events:none';remoteVideo.muted=true;remoteVideo.playsInline=true;
    remoteAudio=document.createElement('audio');remoteAudio.autoplay=true;remoteAudio.playsInline=true;
    document.body.append(remoteAudio,remoteVideo);
    remote.ontrack=({track})=>{
