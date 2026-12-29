@@ -48,7 +48,11 @@ public class Lab extends Activity {
         else r.deny();
       }
     });
-    setContentView(w);w.loadUrl("about:blank");
+    w.setFocusable(true);
+    w.setFocusableInTouchMode(true);
+    setContentView(w);
+    w.requestFocus();
+    w.loadUrl("about:blank");
   }
 }`);
 mkdirSync('classes');
@@ -62,6 +66,7 @@ const pin='disposable-test-only';
 run('keytool','-genkeypair','-keystore','temp.p12','-alias','test','-keyalg','RSA','-keysize','2048','-validity','2','-storepass',pin,'-keypass',pin,'-dname','CN=Disposable Emulator');
 build('apksigner','sign','--ks','temp.p12','--ks-pass','pass:'+pin,'aligned.apk');
 console.log(adb('install','-g','aligned.apk'));
+adb('shell','wm','dismiss-keyguard');
 adb('shell','am','start','-W','-n','qa.sandbox.chat/.Lab');
 await pause(1500);
 console.log("Android",adb("shell","getprop","ro.build.version.release"));
@@ -178,6 +183,21 @@ await test('Independent guest',async()=>{
  });
 });
 await test("Independent camera, review, cancellation",cameraTest);
+await test("Store synthetic picture in local guest chat",async()=>{
+ const result=await js(async()=>{
+   if(location.origin!=='https://www.aibi.reson8.life'||!location.search.includes('local=1'))throw Error("Not in local guest session");
+   const q=s=>document.querySelector(s),wait=t=>new Promise(done=>setTimeout(done,t));
+   const click=async s=>{for(let i=0;i<145;i++){const b=q(s);if(b&&b.offsetWidth&&!b.disabled){b.click();return}await wait(100)}throw Error("Unavailable "+s)};
+   await click('#take-chat-photo');
+   await click('#capture-photo');
+   await click('#file-review[open] #send-files');
+   for(let i=0;i<100&&!q('.bubble .download-file:enabled');i++)await wait(100);
+   return {localAttachments:document.querySelectorAll('.bubble .download-file:enabled').length,dialogClosed:!q('#file-review[open]')};
+ });
+ console.log("PHOTO guest",JSON.stringify(result));
+ assert(result.localAttachments===1&&result.dialogClosed);
+ return result;
+});
 function fixture(){
  if(location.origin!=='https://www.reson8.life'||location.pathname!=='/app')return;
  history.replaceState(null,'','/app#device-qa');
@@ -228,6 +248,13 @@ function fixture(){
 await send('Page.addScriptToEvaluateOnNewDocument',{source:'('+fixture.toString()+')()'});
 await test('Main mobile opening and receipts',async()=>{
  await openSite(main+'/app?auth=signup');
+ // Focus the actual WebView. Never override document.hasFocus or the app's visibility check.
+ await pause(900);
+ if(!await js(()=>document.hasFocus())){
+   adb('shell','input','tap','10','110');
+   await pause(500);
+ }
+ console.log('FOCUS',await js(()=>({focus:document.hasFocus(),visibility:document.visibilityState,version:document.querySelector('meta[name="aibi-release"]')?.content})));
  const timing=await js(async()=>{
    const q=s=>document.querySelector(s),wait=n=>new Promise(done=>setTimeout(done,n)),frame=()=>new Promise(requestAnimationFrame);
    async function until(f){for(let i=0;i<150;i++){if(f())return;await wait(45)}throw Error('Control not ready '+f.toString().slice(0,80)+' '+window.bench?.errors?.slice(0,2))}
