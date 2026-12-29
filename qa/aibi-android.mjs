@@ -772,25 +772,21 @@ async function mediaLab(){
  const check=(ok,msg)=>{if(!ok)throw Error(msg)};
  const pc=()=>{const p=new Native({iceServers:[],bundlePolicy:'max-bundle'});peers.push(p);return p};
  const gather=async p=>{await until(()=>p.iceGatheringState==='complete','ICE gathering',65);check(/^a=candidate:/m.test(p.localDescription.sdp),'no local candidate')};
+ let camera;
  const sample=(hz,video)=>{
    const oscillator=ctx.createOscillator(),gain=ctx.createGain(),out=ctx.createMediaStreamDestination();
    oscillator.frequency.value=hz;gain.gain.value=.07;oscillator.connect(gain).connect(out);oscillator.start();sources.push(oscillator,gain,out);
    const stream=out.stream;
-   if(video){
-     const canvas=document.createElement('canvas');canvas.width=208;canvas.height=144;
-     sources.push(canvas);const g=canvas.getContext('2d');let i=0;
-     function draw(){g.fillStyle=++i%2?'navy':'teal';g.fillRect(0,0,208,144);g.fillStyle='white';g.fillRect(i%145,20,44,33)}
-     draw();timers.push(setInterval(draw,96));stream.addTrack(canvas.captureStream(10).getVideoTracks()[0]);
-   }
+   if(video)stream.addTrack(camera.getVideoTracks()[0].clone());
    tracks.push(...stream.getTracks());return stream
  };
  const inbound=async p=>{
-   let audio=0,frames=0,packets=0;
+   let audio=0,frames=0,packets=0,vpackets=0;
    for(const v of (await p.getStats()).values())if(v.type==='inbound-rtp'){
      if((v.kind||v.mediaType)==='audio'){audio+=v.totalAudioEnergy||0;packets+=v.packetsReceived||0}
-     if((v.kind||v.mediaType)==='video')frames+=v.framesDecoded||0;
+     if((v.kind||v.mediaType)==='video'){frames+=v.framesDecoded||0;vpackets+=v.packetsReceived||0}
    }
-   return {energy:Math.round(audio*1000000),frames,packets}
+   return {energy:Math.round(audio*1000000),frames,packets,vpackets}
  };
  let remoteAudio,last,telemetry;let c,control,button,remote,answer,local,remoteVideo,phase,fixtureProblem;
  const baseFetch=window.fetch;
@@ -826,7 +822,12 @@ async function mediaLab(){
  let receiver;
  try{
   for(const video of [false,true]){
-   c=control=local=answer=null;remote=pc();phase=video?'video':'voice';
+   c=control=local=answer=telemetry=null;remote=pc();phase=video?'video':'voice';
+   if(video){
+     // Disposable emulator camera only, the same synthetic moving source in both directions.
+     camera=await capture.call(navigator.mediaDevices,{audio:false,video:{width:{ideal:320},height:{ideal:240},frameRate:{ideal:12}}});
+     tracks.push(...camera.getTracks());
+   }
    const s=sample(780,video);
    for(const t of s.getTracks())remote.addTrack(t,s);
    remoteVideo=document.createElement('video');remoteVideo.muted=true;remoteVideo.playsInline=true;
@@ -843,7 +844,7 @@ async function mediaLab(){
      const tell=()=>{if(ch.readyState==='open')ch.send(JSON.stringify({type:'state',video}))};
      ch.onopen=tell;ch.onmessage=e=>{if(JSON.parse(e.data).type==='video-status')tell()};tell()
    };
-   if(video)callBtn.click();
+   if(video)q('[data-circle="call"]').click();
    const start=await until(()=>q('.call-picker[open] '+(video?'[data-video-start]':'[data-start]')),'start '+phase);
    start.click();
    await until(()=>local&&local.connectionState==='connected'&&remote.connectionState==='connected','peer connection',185);
@@ -856,7 +857,7 @@ async function mediaLab(){
    const mute=q('.call-studio [data-mute]');
    mute.click();check(!c.stream.getAudioTracks()[0].enabled,'mute');
    mute.click();check(c.stream.getAudioTracks()[0].enabled,'unmute');stats.muted++;
-   if(video){
+   if(!video){
      const tx=pc(),rx=pc(),slot=tx.addTransceiver('audio',{direction:'sendonly'}).sender;
      const play=document.createElement('button'),hint=document.createElement('span');
      hint.id='cast-output-state';document.body.append(play,hint);
@@ -891,7 +892,7 @@ async function mediaLab(){
   }
   return stats
  }catch(e){
-  throw Error([phase,e.message,fixtureProblem,JSON.stringify(telemetry||last),local?.connectionState,remote?.connectionState,local?.iceGatheringState,!!answer,!!control].join(' / '))
+  throw Error([phase,e.message,fixtureProblem,JSON.stringify(telemetry||last),stats.cycles,local?.connectionState,remote?.connectionState,local?.iceGatheringState,!!answer,!!control].join(' / '))
  }finally{
   window.AiBiCastCallSound=sound;window.RTCPeerConnection=Native;receiver?.clear();control?.clear();sources.length=0;
   for(const p of peers)p.close();for(const t of tracks)t.stop();for(const timer of timers)clearInterval(timer);
