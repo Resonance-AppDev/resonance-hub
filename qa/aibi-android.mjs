@@ -1,0 +1,253 @@
+// Disposable Android integration test. Only the public UI and its assets are fetched.
+// There is no account. A local fixture supplies synthetic messages and receipt responses.
+import {execFileSync} from 'node:child_process';
+import {mkdtempSync,writeFileSync,mkdirSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {setTimeout as pause} from 'node:timers/promises';
+import assert from 'node:assert/strict';
+process.chdir(mkdtempSync(tmpdir()+'/mobile-check-'));
+const run=(bin,...args)=>execFileSync(bin,args,{encoding:'utf8',timeout:90000}).trim();
+const adb=(...args)=>run('adb',...args);
+const sdk=process.env.ANDROID_HOME, jar=sdk+'/platforms/android-35/android.jar';
+const build=(tool,...args)=>run(sdk+'/build-tools/35.0.0/'+tool,...args);
+const main='https://www.reson8.life', other='https://www.aibi.reson8.life';
+writeFileSync('AndroidManifest.xml',`<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="qa.sandbox.chat">
+  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34"/>
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.CAMERA"/>
+  <application android:usesCleartextTraffic="false" android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <activity android:name=".Lab" android:exported="true" />
+  </application>
+</manifest>`);
+writeFileSync('Lab.java',`package qa.sandbox.chat;
+import android.webkit.*;
+import android.app.Activity;
+import android.view.WindowManager;
+public class Lab extends Activity {
+  public void onCreate(android.os.Bundle state){
+    super.onCreate(state);
+    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    WebView w=new WebView(this);
+    WebView.setWebContentsDebuggingEnabled(true);
+    w.getSettings().setJavaScriptEnabled(true);
+    w.getSettings().setDomStorageEnabled(true);
+    w.getSettings().setMediaPlaybackRequiresUserGesture(false);
+    w.getSettings().setAllowFileAccess(false);
+    w.setWebViewClient(new WebViewClient(){
+      public WebResourceResponse shouldInterceptRequest(WebView v,WebResourceRequest r){
+        android.net.Uri uri=r.getUrl();
+        if(!"https".equals(uri.getScheme()))return null;
+        if("GET".equals(r.getMethod()) && ("www.reson8.life".equals(uri.getHost()) || "www.aibi.reson8.life".equals(uri.getHost())) && !uri.getPath().startsWith("/api/"))return null;
+        return new WebResourceResponse("text/plain","UTF-8",new java.io.ByteArrayInputStream(new byte[0]));
+      }
+    });
+    w.setWebChromeClient(new WebChromeClient(){
+      public void onPermissionRequest(PermissionRequest r){
+        if("https://www.reson8.life".equals(r.getOrigin().toString().replaceAll("/$","")) && java.util.Arrays.asList(r.getResources()).contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE))
+          r.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+        else r.deny();
+      }
+    });
+    setContentView(w);w.loadUrl("about:blank");
+  }
+}`);
+mkdirSync('classes');
+run('javac','-source','8','-target','8','-classpath',jar,'-d','classes','Lab.java');
+run('jar','cf','lab.jar','-C','classes','.');
+build('d8','--lib',jar,'--min-api','29','--output','.','lab.jar');
+build('aapt2','link','--manifest','AndroidManifest.xml','-I',jar,'-o','lab.apk');
+run('zip','-q','lab.apk','classes.dex');
+build('zipalign','-f','4','lab.apk','aligned.apk');
+const pin='disposable-test-only';
+run('keytool','-genkeypair','-keystore','temp.p12','-alias','test','-keyalg','RSA','-keysize','2048','-validity','2','-storepass',pin,'-keypass',pin,'-dname','CN=Disposable Emulator');
+build('apksigner','sign','--ks','temp.p12','--ks-pass','pass:'+pin,'aligned.apk');
+console.log(adb('install','-g','aligned.apk'));
+adb('shell','am','start','-W','-n','qa.sandbox.chat/.Lab');
+await pause(1500);
+const pid=adb('shell','pidof','qa.sandbox.chat');
+assert.match(pid,/^\d+$/);
+adb('forward','tcp:9231','localabstract:webview_devtools_remote_'+pid);
+const pages=await (await fetch('http://127.0.0.1:9231/json/list')).json();
+const debuggerURL=pages.find(p=>p.type==='page').webSocketDebuggerUrl;
+const socket=new WebSocket(debuggerURL);
+const requests=new Map();let sequence=0;
+socket.onmessage=({data})=>{
+  const m=JSON.parse(data);
+  if(m.id&&requests.has(m.id)){requests.get(m.id)(m);requests.delete(m.id)}
+};
+await new Promise((ok,bad)=>{socket.onopen=ok;socket.onerror=bad});
+function send(method,params={}){
+  const id=++sequence;
+  return new Promise((ok,bad)=>{
+    const deadline=setTimeout(()=>bad(Error('Timeout '+method)),95000);
+    requests.set(id,m=>{clearTimeout(deadline);m.error?bad(Error(m.error.message)):ok(m.result)});
+    socket.send(JSON.stringify({method,id,params}));
+  });
+}
+async function js(fn){
+  const r=await send('Runtime.evaluate',{expression:'('+fn.toString()+')()',returnByValue:true,userGesture:true,awaitPromise:true});
+  if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description?.slice(0,320)||r.exceptionDetails.text);
+  return r.result.value;
+}
+async function openSite(url){
+  await send('Page.navigate',{url});
+  for(let i=0;i<85;i++){
+    await pause(350);
+    const state=await js(()=>[location.href,document.readyState]).catch(()=>[]);
+    if(state[0]?.startsWith(url.split('?')[0])&&state[1]==='complete')return;
+  }
+  throw Error('Navigation failed: '+url);
+}
+await send('Page.enable');
+console.log('Device',await js(()=>navigator.userAgent));
+const results=[];
+async function test(name,body){
+ try{
+   const result=await body();
+   results.push({name,result});console.log('RESULT',name,JSON.stringify(result));
+ }catch(e){results.push({name,failed:true});console.error('FAILED',name,String(e.message).slice(0,420));}
+}
+
+await test('Six built-in playback checks',async()=>{
+ await openSite(main+'/avatar-check');
+ const rows=await js(async()=>{
+   const q=s=>document.querySelector(s),sleep=t=>new Promise(f=>setTimeout(f,t));
+   const until=async f=>{for(let i=0;i<120;i++){if(f())return true;await sleep(70)}return false};
+   if(!await until(()=>q('#run')&&!q('#run').disabled))throw Error('Playback tools unavailable');
+   const output=[];
+   for(const o of q('#presenter').options){
+     q('#presenter').value=o.value;q('#run').click();
+     if(!await until(()=>q('dialog[open] [data-talk]:enabled')))throw Error('No player '+o.value);
+     const canvas=q('dialog[open] canvas'),ctx=canvas.getContext('2d');
+     const pixels=()=>ctx.getImageData(130,230,250,140).data;
+     const still=pixels();
+     q('[data-talk]').click();
+     let peak=0,moving=0;
+     for(let n=0;n<78;n++){
+       await sleep(85);
+       const frame=pixels();let changed=0;
+       for(let i=0;i<frame.length;i+=16)if(Math.abs(frame[i]-still[i])>8)changed++;
+       if(changed>30)moving++;
+       peak=Math.max(peak,changed);
+       if(!q('[data-check-result]').hidden)break;
+     }
+     const stats=q('[data-stats]')?.innerText||'';
+     output.push({id:o.value,name:o.textContent,peak,moving,stats:stats.slice(0,270)});
+     q('[data-close]').click();await sleep(160);
+   }
+   return output;
+ });
+ console.log('PLAYBACK',JSON.stringify(rows));
+ assert.equal(rows.length,6);
+ assert(rows.every(r=>r.moving>2&&r.stats.length>0),'Missing playback or motion');
+ return rows.length;
+});
+await test('Device voice inventory',async()=>js(async()=>{
+ if(!window.speechSynthesis)return {supported:false};
+ await new Promise(f=>setTimeout(f,650));return {supported:true,localVoices:speechSynthesis.getVoices().filter(v=>v.localService).length};
+}));
+await test('Independent guest',async()=>{
+ await openSite(other+'/app?local=1');
+ return js(async()=>{
+   const q=s=>document.querySelector(s),sleep=ms=>new Promise(ok=>setTimeout(ok,ms));
+   if(q('#guest')?.offsetWidth)q('#guest').click();
+   for(let i=0;i<50&&!q('#message')?.offsetWidth;i++)await sleep(100);
+   if(!q('#message')?.offsetWidth)throw Error('No composer');
+   const times=[];
+   for(let i=0;i<30;i++){
+      const input=q('#message'),start=performance.now();
+      input.value='Local sample '+i;input.dispatchEvent(new Event('input',{bubbles:true}));
+      q('#compose').requestSubmit();
+      for(let n=0;n<55&&input.value;n++)await sleep(50);
+      if(input.value)throw Error('Guest submission blocked');
+      await new Promise(requestAnimationFrame);times.push(Math.round(performance.now()-start));
+   }
+   times.sort((a,b)=>a-b);
+   return {localMessages:times.length,median:times[15],p95:times[28],camera:!!q('#take-chat-photo'),ask:q('#ask-device')?.innerText};
+ });
+});
+function fixture(){
+ if(location.origin!=='https://www.reson8.life'||location.pathname!=='/app')return;
+ history.replaceState(null,'','/app');
+ const profile={id:'synthetic',email:'nobody@example.invalid',username:'sampleuser',full_name:'Synthetic QA',age_range:'18-plus',profile_completed:1,pilot_access:'adult'};
+ const roles=['general','wisdom','legal','ambassador','marketing','clarity'];
+ const stamp=()=>new Date().toISOString();
+ const rooms=Array.from({length:60},(_,i)=>({id:'x'+i,name:'Test '+i,assistant_key:roles[i%6],kind:'direct',member_count:2,status:'active',history_revision:1,question:'Sample',direct_contact_id:'p'+i,direct_contact_name:'Test '+i,updated_at:stamp()}));
+ const stats=window.bench={read:0,receipt:0,writes:0,limits:[],errors:[]};
+ addEventListener('error',e=>{if(e.message)stats.errors.push(e.message.slice(0,140))});
+ const get=window.fetch.bind(window);
+ const reply=o=>new Response(JSON.stringify(o),{headers:{'Content-Type':'application/json'}});
+ window.fetch=async(url,options={})=>{
+   const u=new URL(url.url||url,location.origin),s=u.pathname;
+   if(u.origin===location.origin&&s.startsWith('/assets/')&&(!options.method||options.method==='GET'))return get(url,options);
+   if(s==='/api/me')return reply({authenticated:true,me:profile,rooms,workspace:{blocks:[],contacts:[],config:{ai_configured:false,ai_providers:[]},memory:{enabled:false,predictive_enabled:false}}});
+   if(s==='/api/rooms')return reply({rooms});
+   if(s==='/api/activity'){
+     const marks=JSON.parse(u.searchParams.get('receipts')||'[]');stats.receipt+=marks.length;
+     return reply({owner:profile.id,people:[],epoch:1,visible:true,receipt_epoch:1,share_receipts:true,receipts:marks.map(id=>({id,count:1,version:0}))});
+   }
+   if(s.endsWith('/read')){stats.read++;return reply({room:s.split('/')[3],count:0})}
+   if(s.endsWith('/attachments'))stats.writes++;
+   const room=rooms.find(r=>s==='/api/rooms/'+r.id);
+   if(room){
+     const count=Number(u.searchParams.get('limit')||80);stats.limits.push(count);
+     const owner={user_id:profile.id,role:'owner',full_name:'Synthetic QA',auto_reply:0};
+     const peer={user_id:room.direct_contact_id,full_name:room.name,role:'member'};
+     const messages=Array.from({length:count},(_,i)=>({id:room.id+'q'+i,room_id:room.id,author_user_id:i%2?peer.user_id:profile.id,author_kind:'human',author_name:i%2?peer.full_name:profile.full_name,created_at:new Date(Date.now()-1000*(count-i)).toISOString(),reactions:[],body:'Synthetic line '+i,my_read:false}));
+     Object.assign(messages[count-3],{author_user_id:null,author_kind:'ai',assistant_key:room.assistant_key,body:'Synthetic test reply'});
+     await new Promise(done=>setTimeout(done,100));
+     return reply({room,my_membership:owner,members:[owner,peer],contact:{id:peer.user_id,full_name:peer.full_name},messages,ai_jobs:[],history:{next_before:'200'}});
+   }
+   return reply({changed:false,messages:[],contacts:[],people:[]});
+ };
+}
+await send('Page.addScriptToEvaluateOnNewDocument',{source:'('+fixture.toString()+')()'});
+await test('Main mobile opening and receipts',async()=>{
+ await openSite(main+'/app?auth=signup');
+ const timing=await js(async()=>{
+   const q=s=>document.querySelector(s),wait=n=>new Promise(done=>setTimeout(done,n)),frame=()=>new Promise(requestAnimationFrame);
+   async function until(f){for(let i=0;i<150;i++){if(f())return;await wait(45)}throw Error('Control not ready '+f.toString().slice(0,80)+' '+window.bench?.errors?.slice(0,2))}
+   const times=[],seen=new Set();let badges=0;
+   for(let i=0;i<24;i++){
+     const id='x'+i%6, row=()=>q('#overview-room-list [data-room="'+id+'"]');
+     await until(row);
+     const start=performance.now();row().click();
+     await until(()=>q('#message-'+id+'q15')&&q('#composer-input:enabled'));
+     await frame();
+     times.push(Math.round(performance.now()-start));
+     const speaker=q('[data-speaker]')?.dataset.speaker;
+     if(speaker)seen.add(speaker);
+     if(i%4===0){
+       await wait(1350);
+       if(q('[data-sent-receipt].is-read'))badges++;
+     }
+     if(i<23){q('#back-to-directory').click();await until(()=>q('#overview-room-list'));await frame()}
+   }
+   times.sort((a,b)=>a-b);
+   return {roles:[...seen],opens:times.length,median:times[12],p95:times[22],badges,...window.bench};
+ });
+ console.log('OPEN',JSON.stringify(timing));
+ assert.equal(timing.roles.length,6);
+ assert(timing.badges>0&&timing.read>0,'Read display or response not observed');
+ return timing.opens;
+});
+await test('Emulated camera, photo review and cancellation',async()=>{
+ const camera=await js(async()=>{
+   const q=s=>document.querySelector(s),wait=ms=>new Promise(done=>setTimeout(done,ms));
+   if(!q('#take-chat-photo'))throw Error('Camera control missing');
+   q('#take-chat-photo').click();
+   for(let i=0;i<150&&!q('#camera-shutter')?.offsetWidth;i++)await wait(100);
+   if(!q('#camera-shutter')?.offsetWidth)throw Error(q('#chat-camera p')?.innerText||'Camera unavailable');
+   const video=q('#chat-camera video'),tracks=video.srcObject.getTracks();
+   const size=[video.videoWidth,video.videoHeight];q('#camera-shutter').click();
+   for(let i=0;i<80&&!q('#file-review[open]');i++)await wait(100);
+   const review=q('#file-review[open]');if(!review)throw Error('Photo review missing');
+   review.close();await wait(250);
+   return {size,stopped:tracks.every(t=>t.readyState==='ended'),uploads:window.bench.writes};
+ });
+ console.log('PHOTO',JSON.stringify(camera));
+ assert(camera.size[0]>0&&camera.stopped&&camera.uploads===0);return 'passed';
+});
+socket.close();
+console.log('SUMMARY',JSON.stringify(results));
+if(results.some(r=>r.failed))process.exitCode=1;
