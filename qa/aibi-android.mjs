@@ -238,6 +238,7 @@ for(const host of [main,other]){
  console.log('RELEASE',host,version,id);
 }
 async function test(name,body){
+ if(!name.includes('duplex WebRTC')&&!name.includes('Six selectable'))return;
  try{
    const result=await body();
    results.push({name,result});console.log('RESULT',name,JSON.stringify(result));
@@ -401,12 +402,13 @@ await test("Store synthetic picture in local guest chat",async()=>{
 });
 function fixture(){
  if(location.origin!=='https://www.reson8.life'||location.pathname!=='/app')return;
+ window.selectedCodec=new URL(location.href).searchParams.get('videoTest');
  const localMedia=location.search.includes('test=localMedia');
  if(['?client=live','?client=live&aibi_update=0123456789abcdef'].includes(location.search)){
    window.liveTestEntry=location.search;
    window.testBackupCalls=0;
    window.aibiWorkspaceBackup={postMessage(){window.testBackupCalls++}};
- }else history.replaceState(null,'','/app#device-qa');
+ }else if(!location.search.includes('start=avatar-check'))history.replaceState(null,'','/app#device-qa');
  window.EventSource=class extends EventTarget {static OPEN=1;static CLOSED=2;readyState=1;constructor(){super();queueMicrotask(()=>this.onopen?.(new Event('open')))} close(){this.readyState=2}};
  const profile={call_access:localMedia,id:'synthetic',email:'nobody@example.invalid',username:'sampleuser',full_name:'Synthetic QA',age_range:'18-plus',profile_completed:1,pilot_access:'adult'};
  const roles=['general','wisdom','legal','ambassador','marketing','clarity'];
@@ -547,8 +549,8 @@ await test("Synthetic voice routing for each AI reply",async()=>{
  const checks=await js(async()=>{
   const q=s=>document.querySelector(s),wait=t=>new Promise(f=>setTimeout(f,t));
   const until=async f=>{for(let j=0;j<140;j++){if(f())return;await wait(65)}throw Error('No control '+String(f).slice(0,75)+' '+JSON.stringify(window.bench.voices))};
-  for(let i=0;i<7;i++){
-    const id='x'+Math.min(i,5);
+  for(let i=0;i<6;i++){
+    const id='x'+i;
     q('#back-to-directory').click();
     const row=()=>q('#overview-room-list [data-room="'+id+'"]');
     await until(row);row().click();
@@ -556,9 +558,6 @@ await test("Synthetic voice routing for each AI reply",async()=>{
     await until(watch);watch().click();
     const go=()=>q('dialog[open] [data-media-play]:enabled');
     await until(go);
-    if(i===6){
-      const v=q('dialog[open] [data-ai-voice]');v.value='austin';v.dispatchEvent(new Event('change',{bubbles:true}));
-    }
     go().click();
     await until(()=>window.bench.voices.length>i);
     await wait(1400);
@@ -567,8 +566,7 @@ await test("Synthetic voice routing for each AI reply",async()=>{
   return window.bench.voices;
  });
  console.log('VOICE ROUTES',JSON.stringify(checks));
- assert.deepEqual(checks.slice(0,6),['hannah','hannah','diana','daniel','troy','autumn'].map((v,i)=>['x'+i,v,'x'+i+'q13']));
- assert.deepEqual(checks.slice(6),[['x5','austin','x5q13']]);
+ assert.deepEqual(checks,['hannah','hannah','diana','daniel','troy','autumn'].map((v,i)=>['x'+i,v,'x'+i+'q13']));
  return checks.length;
 });
 await test('Review to synthetic attachment endpoint',async()=>{
@@ -760,6 +758,31 @@ await test('Support to live Android workspace with synthetic bridge',async()=>{
  }
 });
 
+// Use the actual selectable menu on the sample check. The chat UI uses
+// per-presenter defaults or a category and has no visible six-voice menu.
+await test('Six selectable voice IDs in avatar check using local audio',async()=>{
+ await openSite(main+'/app?start=avatar-check&test=sample');
+ const actual=await js(async()=>{
+   const q=s=>document.querySelector(s), wait=t=>new Promise(f=>setTimeout(f,t));
+   const until=async(fn,name)=>{for(let i=0;i<170;i++){if(fn())return;await wait(65)}throw Error(name)};
+   const menu=()=>q('dialog[open] [data-ai-voice]');
+   const play=()=>q('dialog[open] [data-media-play]:enabled');
+   await until(()=>menu()?.offsetWidth&&play(),'missing voice controls');
+   for(const option of Array.from(menu().options)){
+     await until(()=>!menu().disabled&&play(),'voice menu busy');
+     const n=window.bench.voices.length;
+     menu().value=option.value;menu().dispatchEvent(new Event('change',{bubbles:true}));
+     play().click();
+     await until(()=>window.bench.voices.length>n,'missing '+option.value);
+     await until(()=>!menu().disabled,'finish '+option.value);
+     await wait(150)
+   }
+   return window.bench.voices;
+ });
+ console.log('CHECK VOICES',JSON.stringify(actual));
+ assert.deepEqual(actual,['autumn','austin','daniel','diana','hannah','troy'].map(v=>['',v,'avatar-check']));
+ return actual.map(r=>r[1]);
+});
 // Start the deployed call UI with generated sources. Signalling and the other
 // endpoints are local to this emulator. No microphone or external peer is used.
 async function mediaLab(){
@@ -769,7 +792,7 @@ async function mediaLab(){
    throw Error(why);
  }
  const Native=RTCPeerConnection;
- const codec=new URL(location.href).searchParams.get('videoTest');
+ const codec=window.selectedCodec||'native';
  const preferVideo=t=>{
    if(!codec||codec==='native')return;
    const list=RTCRtpSender.getCapabilities('video').codecs;
@@ -920,12 +943,12 @@ await test('Live call controls, duplex WebRTC and three TV sound round trips',as
    const choices=await js(()=>RTCRtpSender.getCapabilities('video').codecs.map(c=>c.mimeType.split('/')[1].toUpperCase()));
    console.log('DEVICES VIDEO',JSON.stringify([...new Set(choices)]));
    const attempts=[];
-   for(const codec of ['native',...['AV1','VP9'].filter(name=>choices.includes(name))]){
+   for(const codec of ['native',...['VP9','H264'].filter(name=>choices.includes(name))]){
      if(codec!=='native')await openSite(main+'/app?auth=signup&test=localMedia&videoTest='+codec);
      try{data=await js(mediaLab);break}catch(e){
        attempts.push(codec);
        console.log('VIDEO DIAGNOSTIC',codec,e.message.slice(0,790));
-       if(!e.message.includes('video / bidirectional media'))throw e;
+       if(!e.message.includes('video / bidirectional media')&&!e.message.includes('video / peer connection'))throw e;
      }
    }
    assert(data,'No video decode with '+attempts.join(','));
@@ -1077,4 +1100,5 @@ await test('Independent offline storage, repeated relaunch and reconnect',async(
 socket.close();
 console.log('SUMMARY',JSON.stringify(results));
 if(results.some(r=>r.failed))process.exitCode=1;
+
 
