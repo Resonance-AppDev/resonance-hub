@@ -195,11 +195,22 @@ async function js(fn){
   return r.result.value;
 }
 async function openSite(url){
-  await send('Page.navigate',{url});
-  for(let i=0;i<85;i++){
-    await pause(350);
-    const state=await js(()=>[location.href,document.readyState]).catch(()=>[]);
-    if(state[0]?.startsWith(url.split('?')[0])&&state[1]==='complete')return;
+  const dest=new URL(url),entry=dest.pathname==='/install';
+  const paths=['/install','/app','/support','/tv','/remote','/avatar-check'];
+  for(let attempt=1;attempt<=(entry?2:1);attempt++){
+    const start=Date.now(),nav=await send('Page.navigate',{url});
+    let state=[];
+    for(let i=0;i<85&&!nav.errorText;i++){
+      await pause(350);
+      state=await js(()=>[location.origin,location.pathname,document.readyState,performance.getEntriesByType('navigation')[0]?.responseStatus]).catch(()=>[]);
+      if(state[0]===dest.origin && state[1]===dest.pathname && state[2]==='complete'){
+        if(entry)console.log('SETUP LOAD',dest.host,JSON.stringify({ms:Date.now()-start,attempt,status:state[3]}));
+        return;
+      }
+      if(state[0]===dest.origin&&state[2]==='complete'&&i>8&&entry&&state[1]==='/app')throw Error('Unexpected automatic redirect to chat');
+    }
+    console.log('NAVIGATION INCOMPLETE',dest.host,dest.pathname,JSON.stringify({attempt,ms:Date.now()-start,error:nav.errorText?.slice(0,64),page:paths.includes(state[1])?state[1]:'other',ready:state[2],status:state[3]}));
+    if(entry&&attempt===1){await send('Page.stopLoading');await pause(1200)}
   }
   throw Error('Navigation failed: '+url);
 }
@@ -263,6 +274,16 @@ await test('One setup destination and stable Android launch paths',async()=>{
    if(document.documentElement.scrollWidth>innerWidth+1)throw Error('Independent overflow');
  });
  return {...setup,primary:primary.short_name,independent:independent.short_name,redirects:3};
+});
+await test('Repeated warm installer opens across both sites',async()=>{
+ for(let i=0;i<3;i++){
+   await openSite(main+'/install');
+   const first=await js(()=>({release:document.querySelector('meta[name="aibi-release"]')?.content,visible:!!document.querySelector('#get-title')?.offsetWidth,link:!!document.querySelector('a[href="/app"]')}));
+   assert.equal(first.release,releases.get(main));assert(first.visible&&first.link);
+   await openSite(other+'/install');
+   assert(await js(()=>!!document.querySelector('a[href="https://www.reson8.life/install"]')));
+ }
+ return {opens:6};
 });
 await test('TV receiver on a phone and remote controls',async()=>{
  await openSite(main+'/tv');
