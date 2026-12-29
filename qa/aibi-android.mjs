@@ -191,7 +191,7 @@ function send(method,params={}){
 }
 async function js(fn){
   const r=await send('Runtime.evaluate',{expression:'('+fn.toString()+')()',returnByValue:true,userGesture:true,awaitPromise:true});
-  if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description?.slice(0,320)||r.exceptionDetails.text);
+  if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description?.slice(0,840)||r.exceptionDetails.text);
   return r.result.value;
 }
 async function openSite(url){
@@ -237,10 +237,7 @@ for(const host of [main,other]){
  releases.set(host,id);
  console.log('RELEASE',host,version,id);
 }
-// Focused two-way media diagnostic for the two emulator builds.
-const onlyMedia=true;
 async function test(name,body){
- if(onlyMedia&&!name.includes('duplex WebRTC'))return;
  try{
    const result=await body();
    results.push({name,result});console.log('RESULT',name,JSON.stringify(result));
@@ -550,15 +547,19 @@ await test("Synthetic voice routing for each AI reply",async()=>{
  const checks=await js(async()=>{
   const q=s=>document.querySelector(s),wait=t=>new Promise(f=>setTimeout(f,t));
   const until=async f=>{for(let j=0;j<140;j++){if(f())return;await wait(65)}throw Error('No control '+String(f).slice(0,75)+' '+JSON.stringify(window.bench.voices))};
-  for(let i=0;i<6;i++){
-    const id='x'+i;
+  for(let i=0;i<7;i++){
+    const id='x'+Math.min(i,5);
     q('#back-to-directory').click();
     const row=()=>q('#overview-room-list [data-room="'+id+'"]');
     await until(row);row().click();
     const watch=()=>q('#message-'+id+'q13 [data-circle="presenter"]');
     await until(watch);watch().click();
     const go=()=>q('dialog[open] [data-media-play]:enabled');
-    await until(go);go().click();
+    await until(go);
+    if(i===6){
+      const v=q('dialog[open] [data-ai-voice]');v.value='austin';v.dispatchEvent(new Event('change',{bubbles:true}));
+    }
+    go().click();
     await until(()=>window.bench.voices.length>i);
     await wait(1400);
     q('dialog[open] [data-close]').click();await wait(180);
@@ -566,7 +567,8 @@ await test("Synthetic voice routing for each AI reply",async()=>{
   return window.bench.voices;
  });
  console.log('VOICE ROUTES',JSON.stringify(checks));
- assert.deepEqual(checks,['hannah','hannah','diana','daniel','troy','autumn'].map((v,i)=>['x'+i,v,'x'+i+'q13']));
+ assert.deepEqual(checks.slice(0,6),['hannah','hannah','diana','daniel','troy','autumn'].map((v,i)=>['x'+i,v,'x'+i+'q13']));
+ assert.deepEqual(checks.slice(6),[['x5','austin','x5q13']]);
  return checks.length;
 });
 await test('Review to synthetic attachment endpoint',async()=>{
@@ -767,12 +769,16 @@ async function mediaLab(){
    throw Error(why);
  }
  const Native=RTCPeerConnection;
+ const codec=new URL(location.href).searchParams.get('videoTest');
  const preferVideo=t=>{
-   const codecs=RTCRtpSender.getCapabilities('video').codecs.filter(x=>/video\/(VP8|rtx|red|ulpfec)$/i.test(x.mimeType));
-   if(codecs.some(x=>/vp8$/i.test(x.mimeType)))t.setCodecPreferences(codecs);
+   if(!codec||codec==='native')return;
+   const list=RTCRtpSender.getCapabilities('video').codecs;
+   const chosen=list.filter(x=>x.mimeType.toUpperCase()==='VIDEO/'+codec);
+   if(!chosen.length)throw Error('Unavailable '+codec);
+   t.setCodecPreferences([...chosen,...list.filter(x=>/video\/(rtx|red|ulpfec)$/i.test(x.mimeType))]);
  };
  const peers=[],tracks=[],sources=[],timers=[],ctx=new AudioContext();
- const stats={cycles:0,muted:0,leaves:0,rounds:[]};
+ const stats={codec,cycles:0,muted:0,leaves:0,rounds:[]};
  const check=(ok,msg)=>{if(!ok)throw Error(msg)};
  const pc=()=>{const p=new Native({iceServers:[],bundlePolicy:'max-bundle'});peers.push(p);return p};
  const gather=async p=>{await until(()=>p.iceGatheringState==='complete','ICE gathering',65);check(/^a=candidate:/m.test(p.localDescription.sdp),'no local candidate')};
@@ -910,7 +916,20 @@ await test('Live call controls, duplex WebRTC and three TV sound round trips',as
  try{
    await send('Network.setUserAgentOverride',{userAgent:ua+' AiBiAndroid/2 AiBiPreview/17'});
    await openSite(main+'/app?auth=signup&test=localMedia');
-   const data=await js(mediaLab);
+   let data;
+   const choices=await js(()=>RTCRtpSender.getCapabilities('video').codecs.map(c=>c.mimeType.split('/')[1].toUpperCase()));
+   console.log('DEVICES VIDEO',JSON.stringify([...new Set(choices)]));
+   const attempts=[];
+   for(const codec of ['native',...['AV1','VP9'].filter(name=>choices.includes(name))]){
+     if(codec!=='native')await openSite(main+'/app?auth=signup&test=localMedia&videoTest='+codec);
+     try{data=await js(mediaLab);break}catch(e){
+       attempts.push(codec);
+       console.log('VIDEO DIAGNOSTIC',codec,e.message.slice(0,790));
+       if(!e.message.includes('video / bidirectional media'))throw e;
+     }
+   }
+   assert(data,'No video decode with '+attempts.join(','));
+   data.retried=attempts;
    console.log('MEDIA',JSON.stringify(data));
    assert(data.rounds.length===2&&data.cycles===3&&data.muted===2&&data.leaves===2);
    return data;
@@ -1056,7 +1075,6 @@ await test('Independent offline storage, repeated relaunch and reconnect',async(
  return {offlineShell503:hits,offlineLoads:2,items:count,photos:1,onlineRecovery:true};
 });
 socket.close();
-assert.equal(results.length,1);
 console.log('SUMMARY',JSON.stringify(results));
 if(results.some(r=>r.failed))process.exitCode=1;
 
